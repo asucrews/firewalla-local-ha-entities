@@ -20,7 +20,13 @@ from ..models import (
     FirewallaSwitchUplink,
     FirewallaWiredAttachment,
 )
-from ..utils.values import normalized_epoch_seconds
+from ..utils.values import (
+    normalized_epoch_seconds,
+    normalized_float,
+    normalized_int,
+    normalized_number,
+    normalized_string,
+)
 from .base_manager import FirewallaBaseManager
 
 _RAW_NETWORK_CONFIG_KEY: Final = "networkConfig"
@@ -185,11 +191,8 @@ def _format_valid_mac(value: object) -> str | None:
 
 
 def _as_str(value: object) -> str | None:
-    """Return a non-empty stripped string or None."""
-    if not isinstance(value, str):
-        return None
-    stripped = value.strip()
-    return stripped or None
+    """Return a non-empty stripped string, or None."""
+    return normalized_string(value)
 
 
 def _as_bool(value: object) -> bool | None:
@@ -197,22 +200,37 @@ def _as_bool(value: object) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
-def _as_int(value: object) -> int | None:
-    """Return an int (excluding bool) or None."""
+def _as_strict_int(value: object) -> int | None:
+    """Return an int (excluding bool) or None, without string coercion.
+
+    Fork-only inputs (switch counters, port configuration, channel utilization
+    and the other fork-specific telemetry below) keep this strict path so a
+    loosely typed string never becomes a measurement there.
+    """
     if isinstance(value, bool):
         return None
     return value if isinstance(value, int) else None
 
 
-def _as_int_tuple(value: object) -> tuple[int, ...]:
-    """Return a tuple of ints (excluding bool) from a list payload."""
+def _as_int(value: object) -> int | None:
+    """Return an integer when one can be honestly derived."""
+    return normalized_int(value)
+
+
+def _as_strict_int_tuple(value: object) -> tuple[int, ...]:
+    """Return a tuple of strict ints (excluding bool) from a list payload."""
     if not isinstance(value, list):
         return ()
-    return tuple(item for item in (_as_int(raw) for raw in value) if item is not None)
+    return tuple(
+        item for item in (_as_strict_int(raw) for raw in value) if item is not None
+    )
 
 
-def _as_float(value: object) -> float | None:
-    """Return a finite float (excluding bool) or None."""
+def _as_strict_float(value: object) -> float | None:
+    """Return a finite float (excluding bool) or None, without string coercion.
+
+    Fork-only inputs keep this strict path; see :func:`_as_strict_int`.
+    """
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)) and isfinite(value):
@@ -220,8 +238,19 @@ def _as_float(value: object) -> float | None:
     return None
 
 
-def _as_number(value: object) -> int | float | None:
-    """Return an int or finite float (excluding bool) or None."""
+def _as_float(value: object) -> float | None:
+    """Return a finite float when one can be honestly derived."""
+    parsed = normalized_float(value)
+    if parsed is None or not isfinite(parsed):
+        return None
+    return parsed
+
+
+def _as_strict_number(value: object) -> int | float | None:
+    """Return an int or finite float (excluding bool) or None, without coercion.
+
+    Fork-only inputs keep this strict path; see :func:`_as_strict_int`.
+    """
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -229,6 +258,14 @@ def _as_number(value: object) -> int | float | None:
     if isinstance(value, float) and isfinite(value):
         return value
     return None
+
+
+def _as_number(value: object) -> int | float | None:
+    """Return an int or finite float when one can be honestly derived."""
+    parsed = normalized_number(value)
+    if isinstance(parsed, float) and not isfinite(parsed):
+        return None
+    return parsed
 
 
 def _as_number_tuple(value: object) -> tuple[int | float, ...] | None:
@@ -991,9 +1028,9 @@ class FirewallaWirelessManager(FirewallaBaseManager):
             )
             setting = FirewallaSwitchPortSetting(
                 port=port_num,
-                pvid=_as_int(raw_port_value.get(_RAW_PVID_KEY)),
-                untagged=_as_int_tuple(raw_port_value.get(_RAW_UNTAGGED_KEY)),
-                tagged=_as_int_tuple(raw_port_value.get(_RAW_TAGGED_KEY)),
+                pvid=_as_strict_int(raw_port_value.get(_RAW_PVID_KEY)),
+                untagged=_as_strict_int_tuple(raw_port_value.get(_RAW_UNTAGGED_KEY)),
+                tagged=_as_strict_int_tuple(raw_port_value.get(_RAW_TAGGED_KEY)),
                 lan_uid=lan_uid,
             )
             existing = ports_by_num.get(port_num)
@@ -1191,7 +1228,7 @@ class FirewallaWirelessManager(FirewallaBaseManager):
                     if band is None or raw_val is None:
                         continue
                     present_bands.add(band)
-                    util = _as_int(raw_val)
+                    util = _as_strict_int(raw_val)
                     if util is not None and 0 <= util <= 100:
                         utilization_by_band[band] = util
 
@@ -1224,14 +1261,14 @@ class FirewallaWirelessManager(FirewallaBaseManager):
             latency = _as_float(raw_live.get(_RAW_LATENCY_TO_CONTROLLER_KEY))
             latency_ms = latency if latency is not None and latency >= 0.0 else None
 
-            ecm_conn = _as_int(raw_live.get(_RAW_ECM_CONN_COUNT_KEY))
+            ecm_conn = _as_strict_int(raw_live.get(_RAW_ECM_CONN_COUNT_KEY))
             ecm_conn_count = (
                 ecm_conn if ecm_conn is not None and ecm_conn >= 0 else None
             )
             load_1m, load_5m, load_15m = self._extract_load_avg(
                 raw_live.get(_RAW_LOAD_AVG_KEY)
             )
-            free_overlayfs = _as_float(raw_live.get(_RAW_FREE_OVERLAYFS_KEY))
+            free_overlayfs = _as_strict_float(raw_live.get(_RAW_FREE_OVERLAYFS_KEY))
             free_storage_percent = (
                 round(free_overlayfs * 100, 1)
                 if free_overlayfs is not None and 0.0 <= free_overlayfs <= 1.0
@@ -1368,7 +1405,7 @@ class FirewallaWirelessManager(FirewallaBaseManager):
             ),
             firmware_version=_as_str(system_status.get(_RAW_FIRMWARE_VERSION_KEY)),
             agent_version=_as_str(raw_record.get(_RAW_VERSION_KEY)),
-            poe_budget_raw=_as_number(system_status.get(_RAW_BUDGET_UTIL_KEY)),
+            poe_budget_raw=_as_strict_number(system_status.get(_RAW_BUDGET_UTIL_KEY)),
             ports=self._extract_switch_ports(raw_record.get(_RAW_PORTS_KEY)),
         )
 
@@ -1379,7 +1416,7 @@ class FirewallaWirelessManager(FirewallaBaseManager):
             return None
         counters: list[float] = []
         for field_name in _SWITCH_CPU_FIELDS:
-            counter = _as_number(value.get(field_name))
+            counter = _as_strict_number(value.get(field_name))
             if counter is None or counter < 0:
                 return None
             counters.append(float(counter))
@@ -1425,8 +1462,8 @@ class FirewallaWirelessManager(FirewallaBaseManager):
         """Return free memory % from memUtil, or None when malformed (D3)."""
         if not isinstance(value, dict):
             return None
-        total = _as_number(value.get(_RAW_TOTAL_KEY))
-        free = _as_number(value.get(_RAW_FREE_KEY))
+        total = _as_strict_number(value.get(_RAW_TOTAL_KEY))
+        free = _as_strict_number(value.get(_RAW_FREE_KEY))
         if total is None or total <= 0 or free is None or free < 0:
             return None
         return round(100 * free / total, 1)
@@ -1437,7 +1474,7 @@ class FirewallaWirelessManager(FirewallaBaseManager):
     ) -> int | float | None:
         """Return switch uptime seconds, preferring top-level sysUptime."""
         for candidate in (sys_uptime, status_uptime):
-            uptime = _as_number(candidate)
+            uptime = _as_strict_number(candidate)
             if uptime is not None and uptime >= 0:
                 return uptime
         return None
@@ -1462,7 +1499,7 @@ class FirewallaWirelessManager(FirewallaBaseManager):
                 port = _as_str(raw_number)
             if port is None or port in ports:
                 continue
-            speed = _as_int(raw_port.get(_RAW_LINK_SPEED_KEY))
+            speed = _as_strict_int(raw_port.get(_RAW_LINK_SPEED_KEY))
             ports[port] = FirewallaSwitchPortLive(
                 port=port,
                 link_up=_as_bool(raw_port.get(_RAW_LINK_UP_KEY)),
@@ -1556,9 +1593,9 @@ class FirewallaWirelessManager(FirewallaBaseManager):
             raw_port = raw_eths[port_name]
             if not isinstance(raw_port, dict):
                 continue
-            speed = _as_int(raw_port.get(_RAW_LINK_SPEED_KEY))
-            tx = _as_int(raw_port.get(_RAW_TX_BYTES_KEY))
-            rx = _as_int(raw_port.get(_RAW_RX_BYTES_KEY))
+            speed = _as_strict_int(raw_port.get(_RAW_LINK_SPEED_KEY))
+            tx = _as_strict_int(raw_port.get(_RAW_TX_BYTES_KEY))
+            rx = _as_strict_int(raw_port.get(_RAW_RX_BYTES_KEY))
             ports[port_name] = FirewallaAccessPointPortLive(
                 port=port_name,
                 connected=_as_bool(raw_port.get(_RAW_CONNECTED_KEY)),
