@@ -912,6 +912,39 @@ def test_ssid_band_traffic_ignores_nameless_interfaces_and_isolates_band_drop() 
     assert manager.get_ssid_band_rx_bytes("TestNet", "5g") == 8000
 
 
+def test_ssid_band_explicit_zero_bytes_read_as_zero_not_unavailable() -> None:
+    """An interface reporting 0 bytes is a measured zero; a missing band is absent."""
+    manager = _make_manager()
+    payload: dict[str, object] = {
+        "networkConfig": {
+            "apc": {
+                "assets": {
+                    "ap-1": {"model": "fwap-D", "sysConfig": {"name": "AP 1"}},
+                }
+            }
+        },
+        "assets": {
+            "ap-1": {
+                "aps": {
+                    "ath0": {
+                        "ssid": "TestNet",
+                        "band": "2g",
+                        "txBytes": 0,
+                        "rxBytes": 0,
+                    },
+                }
+            }
+        },
+    }
+
+    manager.handle_refresh(payload)
+    assert manager.has_ssid_band_interface("TestNet", "2g") is True
+    assert manager.get_ssid_band_tx_bytes("TestNet", "2g") == 0
+    assert manager.get_ssid_band_rx_bytes("TestNet", "2g") == 0
+    assert manager.get_ssid_band_tx_bytes("TestNet", "5g") is None
+    assert manager.get_ssid_band_rx_bytes("TestNet", "5g") is None
+
+
 def test_client_counts_return_none_without_stainfo_even_when_ap_is_live() -> None:
     """Test band and SSID client counts return None when _has_sta_data is False."""
     manager = _make_manager()

@@ -112,6 +112,12 @@ def test_integers_read_from_the_encodings_the_box_uses(
     assert normalized_int(value) == expected
 
 
+def test_a_non_finite_float_is_not_an_integer() -> None:
+    """`nan` and `inf` are floats that `int()` raises on, so they are absent."""
+    assert normalized_int(float("nan")) is None
+    assert normalized_int(float("inf")) is None
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [

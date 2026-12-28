@@ -1096,3 +1096,81 @@ def test_redact_errors_strings_fully_redacted_d4() -> None:
         "switch poll failed for branch office",
     ):
         assert secret not in serialized
+
+
+def test_non_topology_errors_keep_pattern_redaction() -> None:
+    """Only topology and switchInfo errors get wholesale redaction."""
+    payload = {
+        "other": {
+            "errors": ["failed to reach host at 192.168.1.1"],
+        }
+    }
+
+    redacted = redact_runtime_init_payload(payload)
+
+    assert redacted["other"]["errors"] == ["failed to reach host at **REDACTED_IP_1**"]
+
+
+def test_redact_switch_info_mixed_case_sensitive_fields() -> None:
+    """Mixed-case sensitive switch fields are masked; safe metrics survive."""
+    payload = {
+        "switchInfo": {
+            "info": {
+                "02:00:00:00:03:01": {
+                    "MACAddress": "02:00:00:00:03:01",
+                    "DeviceName": "Switch 1",
+                    "WGPubKey": "wg-secret-key",
+                    "LastConfigHash": "hash-value",
+                    "SnosMd5": "md5-value",
+                    "sysUptime": 123,
+                    "lldps": [
+                        {
+                            "port": "1",
+                            "Sys_Name": "Living Room Box",
+                            "Remote_ID": "eth3-private-id",
+                            "Sys_Description": "Private description",
+                        }
+                    ],
+                    "systemStatus": {
+                        "DeviceName": "Firewalla Switch",
+                        "MacAddress": "02:00:00:00:03:01",
+                        "uptime": 99,
+                    },
+                }
+            },
+            "errors": [],
+        }
+    }
+
+    redacted = redact_runtime_init_payload(payload)
+
+    record = next(iter(redacted["switchInfo"]["info"].values()))
+    assert record["MACAddress"] == "**REDACTED**"
+    assert record["DeviceName"] == "**REDACTED**"
+    assert record["WGPubKey"] == "**REDACTED**"
+    assert record["LastConfigHash"] == "**REDACTED**"
+    assert record["SnosMd5"] == "**REDACTED**"
+    assert record["sysUptime"] == 123
+
+    lldp_entry = record["lldps"][0]
+    assert lldp_entry["port"] == "1"
+    assert lldp_entry["Sys_Name"] == "**REDACTED**"
+    assert lldp_entry["Remote_ID"] == "**REDACTED**"
+    assert lldp_entry["Sys_Description"] == "**REDACTED**"
+
+    assert record["systemStatus"]["DeviceName"] == "**REDACTED**"
+    assert record["systemStatus"]["MacAddress"] == "**REDACTED_MAC_1**"
+    assert record["systemStatus"]["uptime"] == 99
+
+    serialized = json.dumps(redacted)
+    for secret in (
+        "wg-secret-key",
+        "hash-value",
+        "md5-value",
+        "Living Room Box",
+        "eth3-private-id",
+        "Private description",
+        "Switch 1",
+        "Firewalla Switch",
+    ):
+        assert secret not in serialized
