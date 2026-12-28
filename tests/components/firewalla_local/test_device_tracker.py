@@ -3824,3 +3824,192 @@ async def test_wifi_auto_tracker_on_switch_port_gates_presence_on_wired_option(
         assert aa02_on_after.state == STATE_HOME
         assert aa04_on_after.state == STATE_NOT_HOME
         assert ATTR_DEVICE_TRACKER_SWITCH_MAC not in aa01_on_after.attributes
+
+
+async def test_tracked_client_device_removed_when_tracker_deselected(
+    hass: HomeAssistant,
+) -> None:
+    """Test the tracked-client device is removed when its MAC is deselected.
+
+    Covers setup and reload with automatic discovery disabled: the device and
+    its entity record (even when user-disabled) are removed, single-owner
+    devices are deleted on the new device model and only unlinked on the legacy
+    one, and the router device plus unrelated foreign devices survive untouched.
+    """
+    from custom_components.firewalla_local.helpers.device_registry import (
+        device_belongs_to_entry,
+    )
+
+    foreign_entry = MockConfigEntry(domain="upnp", unique_id="foreign-tracker-owner")
+    foreign_entry.add_to_hass(hass)
+    device_registry = dr.async_get(hass)
+    foreign_device = device_registry.async_get_or_create(
+        config_entry_id=foreign_entry.entry_id,
+        identifiers={("upnp", "foreign-tracker")},
+        connections={(dr.CONNECTION_NETWORK_MAC, "02:00:00:00:02:AA")},
+        name="Foreign Tracker",
+    )
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id="license-123",
+        title="Firewalla (192.0.2.1)",
+        data={
+            CONF_LICENSE: "license-123",
+            CONF_HOST: "192.0.2.1",
+            CONF_GID: "gid-123",
+            CONF_EID: "eid-123",
+            CONF_AID: "aid-123",
+            CONF_SYMMETRIC_KEY: "symmetric-key",
+        },
+        options={
+            CONF_DEVICE_TRACKERS: ["02:00:00:00:AA:01"],
+            CONF_DEVICE_TRACKER_AWAY_WINDOW: 15,
+            CONF_WIFI_CLIENT_TRACKERS: False,
+            CONF_WIRED_CLIENT_TRACKERS: False,
+        },
+    )
+    entry.add_to_hass(hass)
+
+    picked_host = FirewallaHostRuntime(
+        mac="02:00:00:00:AA:01",
+        host_name="Picked Phone",
+        ip_address="192.0.2.11",
+        group_name=None,
+        network_name="LAN",
+        connection_type="phone",
+        last_active=1774285600.0,
+        download_bytes=None,
+        upload_bytes=None,
+        stale=False,
+    )
+
+    with (
+        patch(
+            "custom_components.firewalla_local.managers.host_manager.dt_util.utcnow",
+            return_value=_PATCHED_NOW,
+        ),
+        patch(
+            "custom_components.firewalla_local.api.client.FirewallaApiClient.async_get_runtime_init_payload",
+            new=AsyncMock(return_value=_runtime_payload()),
+        ),
+        patch(
+            "custom_components.firewalla_local.api.client.FirewallaApiClient.build_runtime_snapshot",
+            return_value=_snapshot_with_hosts(picked_host, _box_host()),
+        ),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    integration_manager = entry.runtime_data.integration_manager
+    entity_registry = er.async_get(hass)
+    tracked_device = _tracked_client_device(hass, entry, "02:00:00:00:AA:01")
+    assert tracked_device is not None
+    tracker_entry = _device_tracker_registry_entry(hass, entry.entry_id)
+    assert entity_registry.async_get(tracker_entry.entity_id) is not None
+    primary_identifier = integration_manager.build_primary_device_identifier()
+    router_device = async_get_entry_device(
+        device_registry, primary_identifier, entry.entry_id
+    )
+    assert router_device is not None
+
+    # An ordinary refresh with the tracker still selected prunes nothing.
+    integration_manager.async_reconcile_tracked_client_devices(
+        ("02:00:00:00:AA:01",), (picked_host,)
+    )
+    await integration_manager.async_reconcile_device_tracker_entities(
+        ("02:00:00:00:AA:01",),
+        wifi_client_trackers_enabled=False,
+        wired_client_trackers_enabled=False,
+        known_host_macs=frozenset({"02:00:00:00:aa:01"}),
+        wifi_station_macs=frozenset(),
+    )
+    await hass.async_block_till_done()
+    assert _tracked_client_device(hass, entry, "02:00:00:00:AA:01") is not None
+    assert entity_registry.async_get(tracker_entry.entity_id) is not None
+
+    # A user-disabled sibling entity on the removed device is removed as well,
+    # while a disabled sibling on the router survives.
+    entity_registry.async_update_entity(
+        tracker_entry.entity_id, disabled_by=er.RegistryEntryDisabler.USER
+    )
+    router_entities = [
+        entity_entry
+        for entity_entry in er.async_entries_for_config_entry(
+            entity_registry, entry.entry_id
+        )
+        if entity_entry.device_id == router_device.id
+    ]
+    assert router_entities, "expected entities on the router device after setup"
+    router_sibling_id = router_entities[0].entity_id
+    entity_registry.async_update_entity(
+        router_sibling_id, disabled_by=er.RegistryEntryDisabler.USER
+    )
+
+    if not _SINGLE_ENTRY_DEVICE_MODEL:
+        # Legacy multi-entry model: share the tracked-client device with a
+        # second entry so the prune unlinks rather than deletes it.
+        device_registry.async_get_or_create(
+            config_entry_id=foreign_entry.entry_id,
+            identifiers={
+                integration_manager.build_tracked_client_device_identifier(
+                    "02:00:00:00:AA:01"
+                )
+            },
+        )
+
+    await integration_manager.async_reconcile_device_tracker_entities(
+        (),
+        wifi_client_trackers_enabled=False,
+        wired_client_trackers_enabled=False,
+        known_host_macs=frozenset({"02:00:00:00:aa:01"}),
+        wifi_station_macs=frozenset(),
+    )
+    integration_manager.async_reconcile_tracked_client_devices((), ())
+    await hass.async_block_till_done()
+
+    pruned_device = device_registry.async_get(tracked_device.id)
+    if _SINGLE_ENTRY_DEVICE_MODEL:
+        assert pruned_device is None
+    else:
+        assert pruned_device is not None
+        assert not device_belongs_to_entry(pruned_device, entry.entry_id)
+        assert device_belongs_to_entry(pruned_device, foreign_entry.entry_id)
+    assert entity_registry.async_get(tracker_entry.entity_id) is None
+    assert (
+        async_get_entry_device(device_registry, primary_identifier, entry.entry_id)
+        is not None
+    )
+    assert entity_registry.async_get(router_sibling_id) is not None
+    assert device_registry.async_get(foreign_device.id) is not None
+
+    # Reloading with the tracker still deselected keeps it gone.
+    with (
+        patch(
+            "custom_components.firewalla_local.api.client.FirewallaApiClient.async_get_runtime_init_payload",
+            new=AsyncMock(return_value=_runtime_payload()),
+        ),
+        patch(
+            "custom_components.firewalla_local.api.client.FirewallaApiClient.build_runtime_snapshot",
+            return_value=_snapshot_with_hosts(picked_host, _box_host()),
+        ),
+    ):
+        hass.config_entries.async_update_entry(
+            entry,
+            options={
+                CONF_DEVICE_TRACKERS: [],
+                CONF_DEVICE_TRACKER_AWAY_WINDOW: 15,
+                CONF_WIFI_CLIENT_TRACKERS: False,
+                CONF_WIRED_CLIENT_TRACKERS: False,
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert entry.runtime_data is not None
+
+    assert _tracked_client_device(hass, entry, "02:00:00:00:AA:01") is None
+    assert (
+        async_get_entry_device(device_registry, primary_identifier, entry.entry_id)
+        is not None
+    )
+    assert device_registry.async_get(foreign_device.id) is not None

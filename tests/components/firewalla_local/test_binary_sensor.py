@@ -3573,3 +3573,207 @@ async def test_switch_status_exposes_uplink_and_upstream_attributes_d8(
             ATTR_SWITCH_UPSTREAM_PORT,
         ):
             assert attr not in dropped.attributes
+
+
+_SINGLE_ENTRY_DEVICE_MODEL = hasattr(dr.DeviceEntry, "config_entry_id")
+
+
+def _synthetic_ap_payload(*, with_ap: bool) -> dict[str, object]:
+    """Return a raw init payload with or without one synthetic access point."""
+    assets: dict[str, object] = {}
+    children: list[object] = []
+    if with_ap:
+        assets["02:00:00:00:01:AA"] = {
+            "sysConfig": {
+                "name": "Test Attic",
+                "channel": {"5g": "149", "2g": "1"},
+                "led": "off",
+                "txPower": "auto",
+                "country": "US",
+                "meshMode": "mesh",
+                "timezone": "America/New_York",
+                "pauseWifi": False,
+                "disableAcl": False,
+            },
+            "model": "fwap-D",
+        }
+        children = [
+            {
+                "mac": "02:00:00:00:01:AA",
+                "name": "Test Attic",
+                "type": "ap",
+            }
+        ]
+    return {
+        "policyRules": [],
+        "networkConfig": {"apc": {"assets": assets}},
+        "switchTopology": {
+            "info": {
+                "tree": [
+                    {
+                        "mac": "AA:BB:CC:DD:EE:00",
+                        "type": "box",
+                        "children": children,
+                    }
+                ]
+            }
+        },
+    }
+
+
+async def test_ap_device_removed_when_ap_disappears(
+    hass: HomeAssistant,
+) -> None:
+    """Test the AP device is removed when the AP disappears from the payload.
+
+    Covers setup and reload with the AP gone: the device and its entity record
+    (even when user-disabled) are removed, single-owner devices are deleted on
+    the new device model and only unlinked on the legacy one, and the router
+    device plus unrelated foreign devices survive untouched.
+    """
+    from custom_components.firewalla_local.helpers.device_registry import (
+        device_belongs_to_entry,
+    )
+
+    foreign_entry = MockConfigEntry(domain="upnp", unique_id="foreign-ap-owner")
+    foreign_entry.add_to_hass(hass)
+    device_registry = dr.async_get(hass)
+    foreign_device = device_registry.async_get_or_create(
+        config_entry_id=foreign_entry.entry_id,
+        identifiers={("upnp", "foreign-ap")},
+        connections={(dr.CONNECTION_NETWORK_MAC, "02:00:00:00:02:AA")},
+        name="Foreign AP",
+    )
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id="license-123",
+        title="Firewalla (192.168.200.1)",
+        data={
+            CONF_LICENSE: "license-123",
+            CONF_HOST: "192.168.200.1",
+            CONF_GID: "gid-123",
+            CONF_EID: "eid-123",
+            CONF_AID: "aid-123",
+            CONF_SYMMETRIC_KEY: "symmetric-key",
+        },
+        options={},
+    )
+    entry.add_to_hass(hass)
+
+    payload_holder: dict[str, object] = {"payload": _synthetic_ap_payload(with_ap=True)}
+
+    async def _init_payload(*args: object, **kwargs: object) -> dict[str, object]:
+        return payload_holder["payload"]  # type: ignore[return-value]
+
+    with (
+        patch(
+            "custom_components.firewalla_local.api.client.FirewallaApiClient.async_get_runtime_init_payload",
+            new=_init_payload,
+        ),
+        patch(
+            "custom_components.firewalla_local.api.client.FirewallaApiClient.build_runtime_snapshot",
+            return_value=_snapshot_with_hosts(_box_host()),
+        ),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    integration_manager = entry.runtime_data.integration_manager
+    ap_identifier = integration_manager.build_ap_device_identifier("02:00:00:00:01:AA")
+    primary_identifier = integration_manager.build_primary_device_identifier()
+    ap_device = async_get_entry_device(device_registry, ap_identifier, entry.entry_id)
+    assert ap_device is not None
+    router_device = async_get_entry_device(
+        device_registry, primary_identifier, entry.entry_id
+    )
+    assert router_device is not None
+    ap_entities = [
+        entity_entry
+        for entity_entry in er.async_entries_for_config_entry(
+            er.async_get(hass), entry.entry_id
+        )
+        if entity_entry.device_id == ap_device.id
+    ]
+    assert ap_entities, "expected entities on the AP device after setup"
+    ap_entity_id = ap_entities[0].entity_id
+
+    # An ordinary refresh with the AP still present prunes nothing.
+    wireless_manager = entry.runtime_data.wireless_manager
+    integration_manager.async_reconcile_ap_devices(wireless_manager.get_access_points())
+    await hass.async_block_till_done()
+    assert (
+        async_get_entry_device(device_registry, ap_identifier, entry.entry_id)
+        is not None
+    )
+    assert er.async_get(hass).async_get(ap_entity_id) is not None
+
+    # A user-disabled sibling entity on the removed device is removed as well,
+    # while a disabled sibling on the router survives.
+    entity_registry = er.async_get(hass)
+    entity_registry.async_update_entity(
+        ap_entity_id, disabled_by=er.RegistryEntryDisabler.USER
+    )
+    router_entities = [
+        entity_entry
+        for entity_entry in er.async_entries_for_config_entry(
+            entity_registry, entry.entry_id
+        )
+        if entity_entry.device_id == router_device.id
+    ]
+    assert router_entities, "expected entities on the router device after setup"
+    router_sibling_id = router_entities[0].entity_id
+    entity_registry.async_update_entity(
+        router_sibling_id, disabled_by=er.RegistryEntryDisabler.USER
+    )
+
+    if not _SINGLE_ENTRY_DEVICE_MODEL:
+        # Legacy multi-entry model: share the AP device with a second entry so
+        # the prune unlinks rather than deletes it.
+        device_registry.async_get_or_create(
+            config_entry_id=foreign_entry.entry_id,
+            identifiers={ap_identifier},
+        )
+
+    integration_manager.async_reconcile_ap_devices(())
+    await integration_manager.async_reconcile_ap_entities(())
+    await hass.async_block_till_done()
+
+    pruned_device = device_registry.async_get(ap_device.id)
+    if _SINGLE_ENTRY_DEVICE_MODEL:
+        assert pruned_device is None
+    else:
+        assert pruned_device is not None
+        assert not device_belongs_to_entry(pruned_device, entry.entry_id)
+        assert device_belongs_to_entry(pruned_device, foreign_entry.entry_id)
+    assert entity_registry.async_get(ap_entity_id) is None
+    assert (
+        async_get_entry_device(device_registry, primary_identifier, entry.entry_id)
+        is not None
+    )
+    assert entity_registry.async_get(router_sibling_id) is not None
+    assert device_registry.async_get(foreign_device.id) is not None
+
+    # Reloading with the AP still absent keeps it gone and the router alive.
+    payload_holder["payload"] = _synthetic_ap_payload(with_ap=False)
+    with (
+        patch(
+            "custom_components.firewalla_local.api.client.FirewallaApiClient.async_get_runtime_init_payload",
+            new=_init_payload,
+        ),
+        patch(
+            "custom_components.firewalla_local.api.client.FirewallaApiClient.build_runtime_snapshot",
+            return_value=_snapshot_with_hosts(_box_host()),
+        ),
+    ):
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert (
+        async_get_entry_device(device_registry, ap_identifier, entry.entry_id) is None
+    )
+    assert (
+        async_get_entry_device(device_registry, primary_identifier, entry.entry_id)
+        is not None
+    )
+    assert device_registry.async_get(foreign_device.id) is not None
