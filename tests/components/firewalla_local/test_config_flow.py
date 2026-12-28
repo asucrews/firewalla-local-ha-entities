@@ -1337,16 +1337,16 @@ async def test_options_flow_updates_selected_rule_ids(hass) -> None:
                         applies_to=("KADEN's Devices (KADEN)",),
                     ),
                     FirewallaPolicyRule(
-                        rule_id="813",
+                        rule_id="911",
                         action="block",
                         target="TAG",
                         target_type="mac",
                         direction="bidirection",
                         enabled=True,
                         purpose=None,
-                        scope=("A0:9F:10:68:0D:3C",),
+                        scope=("02:00:00:00:00:AA",),
                         tag_refs=(),
-                        target_name="Wopet [A0:9F:10:68:0D:3C]",
+                        target_name="test-host-a [02:00:00:00:00:AA]",
                         dnsmasq_only=True,
                     ),
                 ),
@@ -1373,7 +1373,7 @@ async def test_options_flow_updates_selected_rule_ids(hass) -> None:
             "for KADEN's Devices (KADEN) (enabled)"
         ),
         "743": "[743] block network VLAN10 CORE for KADEN's Devices (KADEN) (enabled)",
-        "813": "[813] block internet for Wopet [A0:9F:10:68:0D:3C] (enabled)",
+        "911": ("[911] block internet for test-host-a [02:00:00:00:00:AA] (enabled)"),
     }
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
@@ -2782,3 +2782,147 @@ async def test_options_flow_uses_manager_candidate_logic_for_rule_choices(hass) 
             "for KADEN's Devices (KADEN) (enabled)"
         ),
     }
+
+
+async def test_resaving_rule_selection_keeps_stored_template_name(hass) -> None:
+    """Re-saving a selection keeps a stored template's name, refreshing the rest.
+
+    A stored template's `name` is the user's label as of selection time. The live
+    rule may resolve a newer display name since, but the re-save must not rewrite
+    the stored name: live display names already come from the in-memory rename in
+    `load_selected_templates`. Every other field still refreshes from the live
+    rule, newly selected rules store the live label, and an unrelated save leaves
+    both templates alone.
+    """
+    old_name = "block internet"
+    live_name = "test-host-a [02:00:00:00:00:AA]"
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id="license-123",
+        title="Firewalla (fire.walla)",
+        data={
+            CONF_LICENSE: "license-123",
+            CONF_HOST: "fire.walla",
+            CONF_GID: "gid-123",
+            CONF_EID: "eid-123",
+            CONF_AID: "aid-123",
+            CONF_SYMMETRIC_KEY: "symmetric-key",
+        },
+        options={
+            CONF_SELECTED_RULE_IDS: ["901"],
+            CONF_SELECTED_RULE_TEMPLATES: [
+                {
+                    "source_rule_id": "901",
+                    "name": old_name,
+                    "action": "block",
+                    "target": "TAG",
+                    "target_type": "mac",
+                    "scope": ["02:00:00:00:00:AA"],
+                    "tag_refs": [],
+                    "dnsmasq_only": False,
+                    "use_bf": False,
+                }
+            ],
+        },
+    )
+    entry.runtime_data = SimpleNamespace(
+        coordinator=SimpleNamespace(
+            data=FirewallaRuntimeSnapshot(
+                appliance_identity=FirewallaApplianceIdentityInput(
+                    host="fire.walla",
+                    group_name="Firewalla",
+                    device_name=None,
+                    model="gold",
+                    serial_number="serial-123",
+                    software_version="1.0.0",
+                ),
+                appliance_runtime=FirewallaApplianceRuntimeInput(),
+                policy_rules=(
+                    FirewallaPolicyRule(
+                        rule_id="901",
+                        action="block",
+                        target="TAG",
+                        target_type="mac",
+                        direction="bidirection",
+                        enabled=True,
+                        purpose=None,
+                        scope=("02:00:00:00:00:AA",),
+                        tag_refs=(),
+                        target_name=live_name,
+                        dnsmasq_only=True,
+                    ),
+                    FirewallaPolicyRule(
+                        rule_id="902",
+                        action="block",
+                        target="TAG",
+                        target_type="mac",
+                        direction="bidirection",
+                        enabled=True,
+                        purpose=None,
+                        scope=("02:00:00:00:00:AB",),
+                        tag_refs=(),
+                        target_name="test-host-b [02:00:00:00:00:AB]",
+                        dnsmasq_only=True,
+                    ),
+                ),
+                exception_rule_count=0,
+            )
+        )
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        user_input={"next_step_id": "rule_selection"},
+    )
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        user_input={"next_step_id": "edit_rule_selection"},
+    )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "edit_rule_selection"
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        user_input={CONF_SELECTED_RULE_IDS: ["901", "902"]},
+    )
+
+    assert result["type"] is FlowResultType.MENU
+    assert result["step_id"] == "init"
+    templates = entry.options[CONF_SELECTED_RULE_TEMPLATES]
+    assert [template["source_rule_id"] for template in templates] == ["901", "902"]
+    kept, fresh = templates
+    assert kept["name"] == old_name
+    assert kept["scope"] == ["02:00:00:00:00:AA"]
+    assert kept["tag_refs"] == []
+    assert kept["dnsmasq_only"] is True
+    assert kept["use_bf"] is True
+    assert fresh["name"] == "block internet for test-host-b [02:00:00:00:00:AB]"
+
+    before = [dict(template) for template in templates]
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        user_input={"next_step_id": "general_options"},
+    )
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        user_input={"next_step_id": "system_settings"},
+    )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "system_settings"
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        user_input={
+            CONF_WATCHED_DEVICE_ONLINE_WINDOW: 6,
+            CONF_DEVICE_TRACKER_AWAY_WINDOW: 20,
+            CONF_UPDATE_INTERVAL: 4,
+            CONF_WIRED_CLIENT_TRACKERS: True,
+        },
+    )
+
+    assert result["type"] is FlowResultType.MENU
+    assert entry.options[CONF_SELECTED_RULE_TEMPLATES] == before

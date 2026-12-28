@@ -178,23 +178,24 @@ def test_format_policy_rule_name_for_global_internet_rule() -> None:
 def test_format_policy_rule_name_for_host_scoped_internet_rule() -> None:
     """A host-scoped Internet Block rule names its host and MAC."""
     rule = FirewallaPolicyRule(
-        rule_id="813",
+        rule_id="911",
         action="block",
         target="TAG",
         target_type="mac",
         direction="bidirection",
         enabled=True,
         purpose=None,
-        scope=("A0:9F:10:68:0D:3C",),
-        target_name="Wopet [A0:9F:10:68:0D:3C]",
+        scope=("02:00:00:00:00:AA",),
+        target_name="test-host-a [02:00:00:00:00:AA]",
     )
 
     assert (
-        format_policy_rule_name(rule) == "block internet for Wopet [A0:9F:10:68:0D:3C]"
+        format_policy_rule_name(rule)
+        == "block internet for test-host-a [02:00:00:00:00:AA]"
     )
     assert (
         format_policy_rule_label(rule)
-        == "block internet for Wopet [A0:9F:10:68:0D:3C] (enabled)"
+        == "block internet for test-host-a [02:00:00:00:00:AA] (enabled)"
     )
 
 

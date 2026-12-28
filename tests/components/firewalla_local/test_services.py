@@ -11741,15 +11741,15 @@ async def test_get_rules_names_host_scoped_internet_block_and_keeps_scope(
         appliance_runtime=FirewallaApplianceRuntimeInput(),
         policy_rules=(
             FirewallaPolicyRule(
-                rule_id="813",
+                rule_id="911",
                 action="block",
                 target="TAG",
                 target_type="mac",
                 direction="bidirection",
                 enabled=True,
                 purpose=None,
-                scope=("A0:9F:10:68:0D:3C",),
-                target_name="Wopet [A0:9F:10:68:0D:3C]",
+                scope=("02:00:00:00:00:AA",),
+                target_name="test-host-a [02:00:00:00:00:AA]",
                 dnsmasq_only=True,
             ),
         ),
@@ -11780,9 +11780,9 @@ async def test_get_rules_names_host_scoped_internet_block_and_keeps_scope(
 
     assert response is not None
     rule = response["rules"][0]
-    assert rule["name"] == "block internet for Wopet [A0:9F:10:68:0D:3C]"
+    assert rule["name"] == "block internet for test-host-a [02:00:00:00:00:AA]"
     assert rule["target"] is None
     assert "TAG" not in json.dumps(rule)
-    assert rule["scope"] == ["A0:9F:10:68:0D:3C"]
+    assert rule["scope"] == ["02:00:00:00:00:AA"]
     assert rule["applies_to"] == []
     assert rule["applies_to_kind"] == []

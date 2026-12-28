@@ -140,12 +140,12 @@ async def test_get_config_entry_diagnostics_redacts_entry_data(
         CONF_SELECTED_RULE_TEMPLATES: [
             {
                 "source_rule_id": "744",
-                "name": "block social",
+                "name": "**REDACTED**",
                 "action": "block",
-                "target": "social",
+                "target": "**REDACTED**",
                 "target_type": "category",
                 "scope": [],
-                "tag_refs": ["tag:17"],
+                "tag_refs": "**REDACTED**",
                 "dnsmasq_only": None,
                 "use_bf": False,
             }
@@ -385,7 +385,35 @@ async def test_get_config_entry_diagnostics_leaks_no_identifying_value(
             domain=DOMAIN,
             title="Firewalla",
             data={CONF_LICENSE: "license-123"},
-            options={},
+            options={
+                CONF_SELECTED_RULE_IDS: ["911", "912"],
+                CONF_SELECTED_RULE_TEMPLATES: [
+                    {
+                        "source_rule_id": "911",
+                        "name": ("block internet for test-host-a [02:00:00:00:00:AA]"),
+                        "action": "block",
+                        "target": "TAG",
+                        "target_type": "mac",
+                        "scope": ["02:00:00:00:00:AA"],
+                        "tag_refs": ["tag:10"],
+                        "dnsmasq_only": True,
+                        "use_bf": True,
+                        "alarm_id": None,
+                    },
+                    {
+                        "source_rule_id": "912",
+                        "name": "block internet for Test Host B",
+                        "action": "block",
+                        "target": "02-00-00-00-00-ab",
+                        "target_type": "mac",
+                        "scope": [],
+                        "tag_refs": [],
+                        "dnsmasq_only": None,
+                        "use_bf": False,
+                        "alarm_id": None,
+                    },
+                ],
+            },
             runtime_data=SimpleNamespace(
                 coordinator=SimpleNamespace(
                     data=_sensitive_snapshot(),
@@ -400,6 +428,44 @@ async def test_get_config_entry_diagnostics_leaks_no_identifying_value(
 
     leaked = [value for value in _SENSITIVE_VALUES if value in serialized]
     assert leaked == [], f"identifying values published in diagnostics: {leaked}"
+
+    # Stored switch templates name the household's hosts, so no stored host
+    # name or MAC may survive in any case or delimiter form.
+    template_values = (
+        "test-host-a",
+        "TEST-HOST-A",
+        "Test Host B",
+        "TEST HOST B",
+        "test host b",
+        "02:00:00:00:00:AA",
+        "02:00:00:00:00:aa",
+        "02-00-00-00-00-AA",
+        "02-00-00-00-00-aa",
+        "02:00:00:00:00:AB",
+        "02:00:00:00:00:ab",
+        "02-00-00-00-00-AB",
+        "02-00-00-00-00-ab",
+    )
+    template_leaked = [value for value in template_values if value in serialized]
+    assert template_leaked == [], (
+        f"template identity published in diagnostics: {template_leaked}"
+    )
+
+    # The templates are redacted, not dropped: the box's own ids, flags and
+    # empty collections stay, and both templates are still there.
+    templates = cast(dict[str, Any], diagnostics["entry_options"])[
+        CONF_SELECTED_RULE_TEMPLATES
+    ]
+    assert len(templates) == 2
+    assert templates[0]["source_rule_id"] == "911"
+    assert templates[0]["action"] == "block"
+    assert templates[0]["target_type"] == "mac"
+    assert templates[0]["dnsmasq_only"] is True
+    assert templates[0]["use_bf"] is True
+    assert templates[1]["source_rule_id"] == "912"
+    assert templates[1]["scope"] == []
+    assert templates[1]["tag_refs"] == []
+    assert templates[1]["alarm_id"] is None
 
     # The payload is redacted, not gutted: the counts and the box's own object
     # ids are what make a report diagnosable.

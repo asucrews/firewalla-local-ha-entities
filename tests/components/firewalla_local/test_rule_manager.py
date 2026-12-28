@@ -463,24 +463,24 @@ async def test_async_delete_rule_updates_index_and_preserves_template() -> None:
 def test_get_switch_candidate_choices_names_host_scoped_rule() -> None:
     """A host-scoped Internet Block rule is a candidate with its host name."""
     raw_rule: dict[str, object] = {
-        "pid": "813",
+        "pid": "911",
         "action": "block",
         "target": "TAG",
         "type": "mac",
-        "scope": ["A0:9F:10:68:0D:3C"],
+        "scope": ["02:00:00:00:00:AA"],
         "dnsmasq_only": True,
         "disabled": "0",
     }
     rule = FirewallaPolicyRule(
-        rule_id="813",
+        rule_id="911",
         action="block",
         target="TAG",
         target_type="mac",
         direction="bidirection",
         enabled=True,
         purpose=None,
-        scope=("A0:9F:10:68:0D:3C",),
-        target_name="Wopet [A0:9F:10:68:0D:3C]",
+        scope=("02:00:00:00:00:AA",),
+        target_name="test-host-a [02:00:00:00:00:AA]",
         dnsmasq_only=True,
         raw_update_payload=raw_rule,
     )
@@ -489,5 +489,5 @@ def test_get_switch_candidate_choices_names_host_scoped_rule() -> None:
     manager.handle_refresh({"policyRules": [raw_rule]}, snapshot)
 
     assert manager.get_switch_candidate_choices() == {
-        "813": "[813] block internet for Wopet [A0:9F:10:68:0D:3C] (enabled)"
+        "911": "[911] block internet for test-host-a [02:00:00:00:00:AA] (enabled)"
     }

@@ -3319,30 +3319,30 @@ async def test_get_runtime_snapshot_normalizes_boolish_policy_encodings() -> Non
     ("raw_hosts", "raw_scope", "expected_target_name"),
     [
         pytest.param(
-            [{"mac": "A0:9F:10:68:0D:3C", "name": "Wopet"}],
-            ["A0:9F:10:68:0D:3C"],
-            "Wopet [A0:9F:10:68:0D:3C]",
+            [{"mac": "02:00:00:00:00:AA", "name": "test-host-a"}],
+            ["02:00:00:00:00:AA"],
+            "test-host-a [02:00:00:00:00:AA]",
             id="known_host_shows_name_and_mac",
         ),
         pytest.param(
             [],
-            ["A0:9F:10:68:0D:3C"],
-            "A0:9F:10:68:0D:3C",
+            ["02:00:00:00:00:AA"],
+            "02:00:00:00:00:AA",
             id="unknown_host_falls_back_to_mac",
         ),
         pytest.param(
-            [{"mac": "A0:9F:10:68:0D:3C", "name": "a0:9f:10:68:0d:3c"}],
-            ["A0:9F:10:68:0D:3C"],
-            "A0:9F:10:68:0D:3C",
+            [{"mac": "02:00:00:00:00:AA", "name": "02:00:00:00:00:aa"}],
+            ["02:00:00:00:00:AA"],
+            "02:00:00:00:00:AA",
             id="host_name_equal_to_mac_renders_mac_only",
         ),
         pytest.param(
             [
-                {"mac": "A0:9F:10:68:0D:3C", "name": "Wopet"},
-                {"mac": "B0:38:29:C0:BA:39", "name": "Hub"},
+                {"mac": "02:00:00:00:00:AA", "name": "test-host-a"},
+                {"mac": "02:00:00:00:00:AB", "name": "Test Host B"},
             ],
-            ["a0:9f:10:68:0d:3c", "B0:38:29:C0:BA:39"],
-            "Wopet [A0:9F:10:68:0D:3C], Hub [B0:38:29:C0:BA:39]",
+            ["02:00:00:00:00:aa", "02:00:00:00:00:AB"],
+            "test-host-a [02:00:00:00:00:AA], Test Host B [02:00:00:00:00:AB]",
             id="multiple_hosts_and_lowercase_scope",
         ),
     ],
@@ -3368,7 +3368,7 @@ async def test_host_scoped_internet_block_rule_names_its_host(
                 "hosts": raw_hosts,
                 "policyRules": [
                     {
-                        "pid": "813",
+                        "pid": "911",
                         "action": "block",
                         "target": "TAG",
                         "type": "mac",
@@ -3399,14 +3399,14 @@ async def test_host_scoped_internet_block_keeps_host_scope_out_of_applies_to() -
         )
         snapshot = client.build_runtime_snapshot(
             {
-                "hosts": [{"mac": "A0:9F:10:68:0D:3C", "name": "Wopet"}],
+                "hosts": [{"mac": "02:00:00:00:00:AA", "name": "test-host-a"}],
                 "policyRules": [
                     {
-                        "pid": "813",
+                        "pid": "911",
                         "action": "block",
                         "target": "TAG",
                         "type": "mac",
-                        "scope": ["A0:9F:10:68:0D:3C"],
+                        "scope": ["02:00:00:00:00:AA"],
                         "dnsmasq_only": True,
                         "disabled": "0",
                     }
@@ -3416,7 +3416,7 @@ async def test_host_scoped_internet_block_keeps_host_scope_out_of_applies_to() -
 
     rule = snapshot.policy_rules[0]
     assert rule.is_tag_scoped is True
-    assert rule.scope == ("A0:9F:10:68:0D:3C",)
+    assert rule.scope == ("02:00:00:00:00:AA",)
     assert rule.tag_refs == ()
     assert rule.applies_to == ()
     assert rule.applies_to_kind == ()
@@ -3433,7 +3433,7 @@ async def test_host_scoped_internet_block_keeps_host_scope_out_of_applies_to() -
         ),
         pytest.param(
             {"tag": ["tag:10"], "target_name": None},
-            "KADEN",
+            "Test Group",
             id="resolved_tag_takes_precedence_over_scope",
         ),
         pytest.param(
@@ -3458,11 +3458,11 @@ async def test_host_scoped_rule_name_precedence_and_scope_gaps(
     resolves to no name rather than a bare action.
     """
     raw_rule: dict[str, object] = {
-        "pid": "813",
+        "pid": "911",
         "action": "block",
         "target": "TAG",
         "type": "mac",
-        "scope": ["a0:9f:10:68:0d:3c"],
+        "scope": ["02:00:00:00:00:aa"],
         "dnsmasq_only": True,
         "disabled": "0",
     }
@@ -3481,8 +3481,8 @@ async def test_host_scoped_rule_name_precedence_and_scope_gaps(
         )
         snapshot = client.build_runtime_snapshot(
             {
-                "hosts": [{"mac": "A0:9F:10:68:0D:3C", "name": "Wopet"}],
-                "tags": {"10": {"name": "KADEN"}},
+                "hosts": [{"mac": "02:00:00:00:00:AA", "name": "test-host-a"}],
+                "tags": {"10": {"name": "Test Group"}},
                 "policyRules": [raw_rule],
             }
         )
@@ -3505,12 +3505,12 @@ async def test_direct_mac_target_resolves_case_insensitively() -> None:
         )
         snapshot = client.build_runtime_snapshot(
             {
-                "hosts": [{"mac": "A0:9F:10:68:0D:3C", "name": "Wopet"}],
+                "hosts": [{"mac": "02:00:00:00:00:AB", "name": "Test Host B"}],
                 "policyRules": [
                     {
-                        "pid": "814",
+                        "pid": "912",
                         "action": "block",
-                        "target": "a0:9f:10:68:0d:3c",
+                        "target": "02:00:00:00:00:ab",
                         "type": "mac",
                         "dnsmasq_only": True,
                         "disabled": "0",
@@ -3519,4 +3519,4 @@ async def test_direct_mac_target_resolves_case_insensitively() -> None:
             }
         )
 
-    assert snapshot.policy_rules[0].target_name == "Wopet"
+    assert snapshot.policy_rules[0].target_name == "Test Host B"

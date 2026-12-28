@@ -788,29 +788,29 @@ def test_build_runtime_inventory_report_promotes_disturb_method() -> None:
 def test_runtime_inventory_names_host_scoped_internet_block_rule() -> None:
     """A host-scoped Internet Block rule is named by host with no review gap."""
     payload = {
-        "hosts": [{"mac": "A0:9F:10:68:0D:3C", "name": "Wopet"}],
+        "hosts": [{"mac": "02:00:00:00:00:AA", "name": "test-host-a"}],
         "policyRules": [
             {
-                "pid": "813",
+                "pid": "911",
                 "action": "block",
                 "target": "TAG",
                 "type": "mac",
-                "scope": ["A0:9F:10:68:0D:3C"],
+                "scope": ["02:00:00:00:00:AA"],
                 "dnsmasq_only": True,
             }
         ],
     }
     rules = (
         FirewallaPolicyRule(
-            rule_id="813",
+            rule_id="911",
             action="block",
             target="TAG",
             target_type="mac",
             direction="bidirection",
             enabled=True,
             purpose=None,
-            scope=("A0:9F:10:68:0D:3C",),
-            target_name="Wopet [A0:9F:10:68:0D:3C]",
+            scope=("02:00:00:00:00:AA",),
+            target_name="test-host-a [02:00:00:00:00:AA]",
             dnsmasq_only=True,
         ),
     )
@@ -823,9 +823,11 @@ def test_runtime_inventory_names_host_scoped_internet_block_rule() -> None:
     )
 
     record = report["rules"][0]
-    assert record["name"] == "block internet for Wopet [A0:9F:10:68:0D:3C]"
-    assert record["label"] == ("block internet for Wopet [A0:9F:10:68:0D:3C] (enabled)")
-    assert record["scope"] == ["A0:9F:10:68:0D:3C"]
+    assert record["name"] == "block internet for test-host-a [02:00:00:00:00:AA]"
+    assert record["label"] == (
+        "block internet for test-host-a [02:00:00:00:00:AA] (enabled)"
+    )
+    assert record["scope"] == ["02:00:00:00:00:AA"]
     assert record["applies_to"] == []
     assert record["matching"] == {
         "kind": "internet_scope",
