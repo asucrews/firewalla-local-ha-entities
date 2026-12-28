@@ -3240,3 +3240,75 @@ async def test_a_malformed_flow_page_raises_rather_than_returning_nothing(
                 target="31",
                 count=300,
             )
+
+
+@pytest.mark.asyncio
+async def test_get_runtime_snapshot_normalizes_boolish_policy_encodings() -> None:
+    """The snapshot decode matches the shared resolvers for boolish encodings.
+
+    The box writes Monitoring and ACL as bools, ints, or strings depending on
+    the field, so the snapshot must read every encoding the shared helpers
+    accept — not just the native bools.
+    """
+    async with ClientSession() as session:
+        client = FirewallaApiClient(
+            session=session,
+            host="192.168.200.1",
+            gid="gid-123",
+            eid="eid-123",
+            aid="aid-123",
+            symmetric_key=TEST_SYMMETRIC_KEY,
+            device_name="Home Assistant",
+        )
+        with patch.object(
+            client,
+            "_async_send_local_message",
+            AsyncMock(
+                return_value={
+                    "groupName": "Firewalla",
+                    "model": "gold",
+                    "cpuid": "serial-123",
+                    "longVersion": "1.0.0",
+                    "hosts": [
+                        {
+                            "mac": "AA:BB:CC:DD:EE:01",
+                            "policy": {
+                                "monitor": "false",
+                                "acl": "false",
+                                "aclTimer": {
+                                    "state": "true",
+                                    "time": 1796188308.9,
+                                },
+                            },
+                        },
+                        {
+                            "mac": "AA:BB:CC:DD:EE:02",
+                            "policy": {"monitor": 0, "acl": 0},
+                        },
+                        {
+                            "mac": "AA:BB:CC:DD:EE:03",
+                            "policy": {"monitor": "maybe", "acl": "maybe"},
+                        },
+                    ],
+                    "policyRules": [],
+                }
+            ),
+        ):
+            snapshot = await client.async_get_runtime_snapshot()
+
+    by_mac = {host.mac: host for host in snapshot.hosts}
+    assert by_mac["AA:BB:CC:DD:EE:01"].monitoring is False
+    assert (
+        by_mac["AA:BB:CC:DD:EE:01"].emergency_access,
+        by_mac["AA:BB:CC:DD:EE:01"].emergency_access_until,
+    ) == (True, 1796188308)
+    assert by_mac["AA:BB:CC:DD:EE:02"].monitoring is False
+    assert (
+        by_mac["AA:BB:CC:DD:EE:02"].emergency_access,
+        by_mac["AA:BB:CC:DD:EE:02"].emergency_access_until,
+    ) == (True, None)
+    assert by_mac["AA:BB:CC:DD:EE:03"].monitoring is None
+    assert (
+        by_mac["AA:BB:CC:DD:EE:03"].emergency_access,
+        by_mac["AA:BB:CC:DD:EE:03"].emergency_access_until,
+    ) == (None, None)
