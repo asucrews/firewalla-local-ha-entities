@@ -4009,7 +4009,13 @@ async def test_tracked_client_device_removed_when_tracker_deselected(
 
     assert entry.runtime_data is not None
 
-    assert _tracked_client_device(hass, entry, "02:00:00:00:AA:01") is None
+    if _SINGLE_ENTRY_DEVICE_MODEL:
+        assert _tracked_client_device(hass, entry, "02:00:00:00:AA:01") is None
+    else:
+        reloaded_device = device_registry.async_get(tracked_device.id)
+        assert reloaded_device is not None
+        assert not device_belongs_to_entry(reloaded_device, entry.entry_id)
+        assert device_belongs_to_entry(reloaded_device, foreign_entry.entry_id)
     assert (
         async_get_entry_device(device_registry, primary_identifier, entry.entry_id)
         is not None

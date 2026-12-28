@@ -3769,9 +3769,16 @@ async def test_ap_device_removed_when_ap_disappears(
         assert await hass.config_entries.async_reload(entry.entry_id)
         await hass.async_block_till_done()
 
-    assert (
-        async_get_entry_device(device_registry, ap_identifier, entry.entry_id) is None
-    )
+    if _SINGLE_ENTRY_DEVICE_MODEL:
+        assert (
+            async_get_entry_device(device_registry, ap_identifier, entry.entry_id)
+            is None
+        )
+    else:
+        reloaded_device = device_registry.async_get(ap_device.id)
+        assert reloaded_device is not None
+        assert not device_belongs_to_entry(reloaded_device, entry.entry_id)
+        assert device_belongs_to_entry(reloaded_device, foreign_entry.entry_id)
     assert (
         async_get_entry_device(device_registry, primary_identifier, entry.entry_id)
         is not None
