@@ -1,7 +1,7 @@
 # Firewalla Local upstream parity (Direction 1, Attributes → Entities)
 
 - Planned 2026-12-28 by Codex `gpt-6.3-astra` (high). Both Claude planning routes had exhausted their quotas.
-- Status — U1–U4 confirmed by the user on 2026-12-28. Step 3a plan review APPROVED by Antigravity Gemini 4 Hydrogen (high) on 2026-12-28 (0 blocking findings, 3 non-blocking notes recorded below). Authorized to implement Phase 1 (CP1).
+- Status — U1–U4 confirmed by the user on 2026-12-28. Step 3a plan review APPROVED by Antigravity Gemini 4 Hydrogen (high) on 2026-12-28 (0 blocking findings, 3 non-blocking notes recorded below). Authorized to implement Phase 1 (CP1). CP1 approved. CP2 R1 changes requested; the T6 fixup is authorized (see T6 and Review log).
 - Source — `ccpk1/firewalla-local-ha` main at `ba289e3bcecf8242e998c37faabe97eda735e3eb`.
 - Target — `asucrews/firewalla-local-ha` at `8eb35741c4e04843655fa898c9c6838c69550a71` (tag `2.13.1`).
 - Common ancestor — `057539578959f33138772cd35b1918714d3f36ff`. PR numbers below refer to upstream unless marked fork.
@@ -93,6 +93,13 @@ The fork has since added switch, wired topology, automatic presence, usage and s
   standalone. Keep router parentage, entry ownership, names, areas, hidden states,
   restore data, selection, deduplication and legacy shared-device behavior. No forced merges, new
   automatic devices, adoption of foreign devices or changes to the prune rules.
+- **Diagnostics.** In `entry_options.selected_rule_templates`, non-empty `name`, `target`, `scope`
+  and `tag_refs` are redacted with the runtime snapshot's policy-rule key policy (T6 fixup P1b).
+  Rule IDs, `alarm_id`, `action`, `target_type`, flags and counts survive. No other diagnostics
+  change.
+- **Stored options.** Re-saving the rule selection keeps an already-stored template's `name` and
+  still refreshes its other fields from the live rule. New selections store the live label. No
+  migration or rewrite of existing entries.
 - **Failures.** An established entry can request reauthentication after sustained rejection. Allow
   neutral HTTP 412 wording and bounded warning/recovery logs. No new credential storage or pairing UI.
 - **Documentation and metadata.** Limit changes to the named documentation sections, the compatibility-tested
@@ -223,6 +230,57 @@ task are the edit allowlist. A failing test does not authorize widening it.
   direct targets, existing custom names and unchanged matching. Verify choices, formatted names,
   inventory and `get_rules` with no sentinel leakage. Explain durable versus expiring rule IDs.
   **Stop at CP2.**
+  - **T6 fixup (CP2 R1, amended 2026-12-28 by the planner).** One extra commit on top of `3bc5f36`,
+    subject ending `(T6 fixup)`. The file allowlist for this commit is exactly `C/config_flow.py`,
+    `C/diagnostics.py`, `T/test_config_flow.py`, `T/test_diagnostics.py`, `T/test_client.py`,
+    `T/test_models.py`, `T/test_rule_manager.py`, `T/test_runtime_inventory.py` and
+    `T/test_services.py`. No change to `C/api/client.py`, `C/models.py`, `C/helpers/`, the rule
+    manager, docs or translations.
+  - **P1a — Stored template label (D5).** In the submit branch of `async_step_edit_rule_selection`,
+    build each selected template from the live candidate as today, but when the rule ID already has
+    a stored template (`_get_stored_rule_templates()`), carry over the stored `name` with
+    `dataclasses.replace(live_template, name=stored_template.name)`. All other fields keep today's
+    refresh from the live rule. Newly selected rules take the live template unchanged. Leave
+    `FirewallaRuleTemplate.from_rule`, the formatter, `load_selected_templates` and the
+    system-settings path alone. Live display names still come from `load_selected_templates`, which
+    already replaces `name` in memory, so improved switch labels need no persisted rewrite.
+  - **P1b — Diagnostics (D7).** In `async_get_config_entry_diagnostics`, after the existing
+    `TO_REDACT_OPTIONS` pass, run the `selected_rule_templates` list through the existing
+    `redact_runtime_snapshot` key policy, the one that already covers `policy_rules` in
+    `runtime_snapshot`. Do not add a new key list or edit `helpers/snapshot_redaction.py`. Result:
+    non-empty `name`, `target`, `scope` and `tag_refs` become `**REDACTED**`. `source_rule_id`,
+    `alarm_id`, `action`, `target_type`, `dnsmasq_only`, `use_bf`, `None` and empty lists survive.
+    Every other options key and `entry_data` stay byte-identical. This covers templates saved before
+    and after this branch and newly selected host-scoped rules.
+  - **P1 regression tests.**
+    - `T/test_config_flow.py`: an entry with a stored host-scoped template whose `name` is the
+      pre-T6 label, plus a live snapshot whose host lookup now resolves that rule. Re-save the
+      unchanged selection. Assert the stored `name` is identical, and the other fields equal the live
+      rule. In the same save, a newly selected rule's template carries the live label. Assert the
+      system-settings save leaves both templates unchanged.
+    - `T/test_diagnostics.py`: update the expected `entry_options` in
+      `test_get_config_entry_diagnostics_redacts_entry_data` to the redacted shape above. Add a case,
+      or extend `test_get_config_entry_diagnostics_leaks_no_identifying_value` (it uses
+      `options={}` today), with stored templates for a host-scoped TAG-sentinel rule and a direct-MAC
+      rule. Assert that no synthetic host name or MAC, in any case or delimiter form, appears anywhere
+      in the serialized payload. Assert that the surviving fields and the template count are intact.
+    - Show each new test failing at `3bc5f36` and passing after the fix (scratch).
+  - **P2 — Synthetic test data (D7).** Replace every host name, MAC and rule ID that the T6 tests took
+    from upstream `6889e33` in the six test files, including the expected labels, choices and
+    `get_rules` payloads that embed them. Use obviously synthetic values: host names such as
+    `test-host-a` / `Test Host B`, locally administered MACs in `02:00:00:00:00:xx` (with a
+    lower-case and a mixed-delimiter variant where the case test needs them), and rule IDs that are
+    not in upstream's tests and don't collide with other fixtures in the same file. Keep the test
+    intent and assertions otherwise unchanged. Pre-existing fork fixtures outside the T6 hunks are
+    out of scope.
+  - **P2 check.** In scratch, extract the host name, MAC and rule-ID tokens from the upstream
+    `6889e33` test changes in the source repository. Count their occurrences, case-insensitively, in
+    `git diff 8eb3574..HEAD`. Report counts only, which must be zero. Never paste the tokens into
+    reports, commits or this plan.
+  - **Fixup checks.** V3 on the primary lane (full suite), plus `test_diagnostics.py`,
+    `test_init_payload_redaction.py` and `test_config_flow.py` on the floor lane. Report the
+    `git diff --name-status 3bc5f36..HEAD` against the allowlist above. Then **stop at CP2** for
+    a fresh pre-review and review round (R2).
 
 ### Phase 3 — Device registry compatibility
 
@@ -357,3 +415,26 @@ tracks deferred checks and closes the authorized issue and this plan only when c
   1. **T9 (`D7` logger hygiene):** Omit `self.client.host` (and any raw `err` / `response_text` / `entry_id`) from new HTTP 412 warning/recovery logs in `coordinator.py`, matching the existing host-free `"The Firewalla box is back online"` style.
   2. **T11 (`U4` archive note):** Include a brief factual completion note inside the archived `FIREWALLA_LOCAL_2_13_1_CLEANUPS_24_COMPLETED.md` distinguishing the verified `2.13.1` release from unrecorded post-install checks, alongside the `plans/in-process/README.md` index entry.
   3. **T8 (`mypy` `warn_unused_ignores`):** Verify `# type: ignore[assignment, unused-ignore]` (if used on `self._attr_device_info` in `device_tracker.py`) passes `mypy` cleanly across both `<=2026.10` and `2026.11+`/`2026.12` lanes at `CP3`.
+- 2026-12-28 — **CP1 (T1–T3, `a4458b6`..`9006a25`): APPROVED** (pre-review: Muse Ember 1.1 medium,
+  ready for reviewer; verdict: Antigravity Gemini 4 Hydrogen high, 0 blocking findings). Phase 2
+  released.
+- 2026-12-28 — **CP2 R1 (T4–T6, `325022a`..`3bc5f36`): CHANGES REQUESTED.** Pre-review by Gemini 4
+  Hydrogen: ready for reviewer. Second review by Muse Wonder 1.0: concur, no blocking findings.
+  Primary review by Codex `gpt-6.3-astra` (high), which also authored this plan: T4 and T5 pass,
+  with two blocking findings in T6.
+  1. **P1 (D5, D7).** Re-saving an unchanged rule selection rewrote a stored template's `name` to
+     the new host-identity label. Diagnostics then exposed it through
+     `entry_options.selected_rule_templates[].name`. The same probe at `d1302c4` did not. The planner
+     traced the cause to the options-flow submit path rebuilding stored templates from
+     `FirewallaRuleTemplate.from_rule`, and diagnostics passing templates through unredacted. The
+     existing whole-payload leak test uses empty options, so it missed this.
+  2. **P2 (D7).** The six T6 test files reuse upstream example identifiers (host name, MAC, rule ID).
+     T6 docs and production hunks were checked and are clean.
+  - Planner amendment (Opus 5.5, medium): T6 fixup added under Phase 2 with its own file allowlist,
+    plus two new Allowed visible changes bullets (Diagnostics, Stored options). This only enforces
+    D5 and D7, so no new user decision is needed. Planner call: the fixup preserves only the stored
+    `name`. Freezing whole templates would stop re-save from refreshing match fields, which T6 did
+    not set out to change. Diagnostics masks `name`, `target`, `scope` and `tag_refs`. That also
+    closes the pre-existing exposure of direct-MAC targets and scope MACs at `8eb3574`, using the
+    snapshot's existing policy rather than a new list. Next: implementer fixup, then a fresh CP2 R2
+    (Gemini pre-review, Codex review, Muse Wonder second review).
