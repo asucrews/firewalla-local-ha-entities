@@ -5,11 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from homeassistant.components.device_tracker import ScannerEntity  # type: ignore[attr-defined]
+from homeassistant.components.device_tracker import ScannerEntity  # type: ignore[attr-defined, unused-ignore]
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -196,6 +197,21 @@ class FirewallaDeviceTracker(
                 suffix=ENTITY_SUFFIX_DEVICE_TRACKER,
             )
         )
+        if self._is_picked:
+            device_info: DeviceInfo = (
+                entry.runtime_data.integration_manager.build_tracked_client_device_info(
+                    mac, self._host
+                )
+            )
+        else:
+            # Standalone automatic trackers declare an empty device info: Core
+            # 2026.11+ then builds no device for them, and older Cores keep
+            # them standalone as before. A pre-existing link is preserved
+            # because an empty declaration never reassigns the entity.
+            device_info = DeviceInfo()
+        # Core <=2026.10 types this attribute as None and ignores the
+        # declaration; Core 2026.11+ reads it to link the tracker.
+        self._attr_device_info = device_info  # type: ignore[assignment, unused-ignore]
         if not self._is_picked:
             self._attr_has_entity_name = False
             host = self._host

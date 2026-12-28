@@ -2995,6 +2995,27 @@ class FirewallaIntegrationManager(FirewallaBaseManager):
             return host.host_name
         return f"{_TRACKED_CLIENT_DEVICE_NAME_PREFIX} {dr.format_mac(mac)}"
 
+    def build_tracked_client_device_info(
+        self, mac: str, host: FirewallaHostRuntime | None
+    ) -> DeviceInfo:
+        """Build the device info identity for one tracked client.
+
+        Selected (picked) device trackers declare this so Core 2026.11+ links
+        them to the manager-owned tracked-client device instead of building a
+        default one. The MAC connection, name fallback and serial mirror the
+        manager-owned device exactly, so the declaration never renames,
+        reassigns or duplicates it.
+        """
+        formatted_mac = dr.format_mac(mac)
+        return DeviceInfo(
+            identifiers={self.build_tracked_client_device_identifier(mac)},
+            connections={(dr.CONNECTION_NETWORK_MAC, formatted_mac)},
+            manufacturer=MANUFACTURER,
+            model=_TRACKED_CLIENT_DEVICE_MODEL,
+            name=self._build_tracked_client_device_name(mac, host),
+            serial_number=formatted_mac,
+        )
+
     def async_ensure_primary_device(self) -> dr.DeviceEntry:
         """Ensure the primary Firewalla device exists in the device registry."""
         system_info = self.system_info
