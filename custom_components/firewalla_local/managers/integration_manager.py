@@ -3023,26 +3023,31 @@ class FirewallaIntegrationManager(FirewallaBaseManager):
             existing_tracked.id if existing_tracked is not None else "",
             config_entry_id=self.entry.entry_id,
         )
-        info: DeviceInfo = DeviceInfo(
+        if conflicting is None:
+            return DeviceInfo(
+                identifiers={identifier},
+                connections={connection},
+                manufacturer=MANUFACTURER,
+                model=_TRACKED_CLIENT_DEVICE_MODEL,
+                name=self._build_tracked_client_device_name(mac, host),
+                serial_number=formatted_mac,
+            )
+        key = ("tracked_client", formatted_mac)
+        if key not in self._logged_skipped_macs:
+            self._logged_skipped_macs.add(key)
+            LOGGER.debug(
+                "Skipping MAC connection for tracked client %s; "
+                "already owned by device %s",
+                formatted_mac,
+                conflicting.id,
+            )
+        return DeviceInfo(
             identifiers={identifier},
             manufacturer=MANUFACTURER,
             model=_TRACKED_CLIENT_DEVICE_MODEL,
             name=self._build_tracked_client_device_name(mac, host),
             serial_number=formatted_mac,
         )
-        if conflicting is None:
-            info["connections"] = {connection}
-        else:
-            key = ("tracked_client", formatted_mac)
-            if key not in self._logged_skipped_macs:
-                self._logged_skipped_macs.add(key)
-                LOGGER.debug(
-                    "Skipping MAC connection for tracked client %s; "
-                    "already owned by device %s",
-                    formatted_mac,
-                    conflicting.id,
-                )
-        return info
 
     def async_ensure_primary_device(self) -> dr.DeviceEntry:
         """Ensure the primary Firewalla device exists in the device registry."""
