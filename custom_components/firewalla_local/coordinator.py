@@ -384,7 +384,10 @@ class FirewallaDataUpdateCoordinator(DataUpdateCoordinator[FirewallaRuntimeSnaps
                 raise ConfigEntryAuthFailed(
                     "Firewalla local runtime rejected the stored pairing credentials"
                 ) from err
-            raise UpdateFailed(f"Unable to fetch Firewalla Local data: {err}") from err
+            raise UpdateFailed(
+                "Unable to fetch Firewalla Local data: Firewalla local runtime "
+                "rejected the stored pairing credentials"
+            ) from err
         except FirewallaApiError as err:
             if not self._unavailable_logged:
                 LOGGER.info("The Firewalla box is unavailable: %s", err)

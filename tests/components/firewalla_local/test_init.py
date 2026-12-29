@@ -1524,11 +1524,13 @@ async def test_coordinator_logs_unavailability_once_and_recovery(
 _REJECTION_START = datetime(2026, 12, 1, tzinfo=UTC)
 
 
-def _mock_412_rejection() -> FirewallaLocalRuntimeNotReadyError:
+def _mock_412_rejection(
+    response_text: str = '{"error":{}}',
+) -> FirewallaLocalRuntimeNotReadyError:
     """Return one synthetic stored-pairing rejection."""
     return FirewallaLocalRuntimeNotReadyError(
         "Firewalla local runtime did not accept the pairing credentials: "
-        'HTTP 412: {"error":{}}'
+        f"HTTP 412: {response_text}"
     )
 
 
@@ -1559,12 +1561,12 @@ def _frozen_rejection_clock(
 
 
 async def _setup_rejection_entry(
-    hass: HomeAssistant, *, host: str, license_id: str
+    hass: HomeAssistant, *, host: str, license_id: str, title: str | None = None
 ) -> MockConfigEntry:
     """Set up one entry with a valid runtime payload."""
     entry = MockConfigEntry(
         domain=DOMAIN,
-        title=f"Firewalla ({host})",
+        title=title or f"Firewalla ({host})",
         data=_rejection_entry_data(host, license_id),
     )
     entry.add_to_hass(hass)
@@ -1610,7 +1612,12 @@ def _frame_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]
 
 
 def _assert_rejection_log_clean(
-    message: str, *, host: str, entry_id: str, license_id: str
+    message: str,
+    *,
+    host: str,
+    entry_id: str,
+    license_id: str,
+    response_text: str = '{"error":{}}',
 ) -> None:
     """Assert one 412 log line carries no host, body, key, or identifier."""
     for token in (
@@ -1622,7 +1629,7 @@ def _assert_rejection_log_clean(
         "eid-",
         "aid-",
         "412",
-        '{"error":{}}',
+        response_text,
     ):
         assert token not in message, token
 
@@ -3023,19 +3030,15 @@ async def test_coordinator_412_recovery_clears_window(
     assert _frame_warnings(caplog) == []
 
 
-async def test_coordinator_412_setup_retry_then_new_coordinator_escalates(
+async def test_coordinator_412_setup_retry_escalates(
     hass: HomeAssistant, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Test a setup retry window survives to a new coordinator, then escalates.
+    """Test a surviving setup-retry window escalates through real setup.
 
     A fresh entry whose first refresh is rejected stays retryable with no
-    reauth flow (no false escalation on initial pairing); a replacement
-    coordinator that still sees rejections at the threshold starts reauth.
+    reauth flow (no false escalation on initial pairing); a real setup after
+    the threshold starts reauth through async_config_entry_first_refresh.
     """
-    from custom_components.firewalla_local.coordinator import (
-        FirewallaDataUpdateCoordinator,
-    )
-
     caplog.set_level(logging.WARNING, logger="custom_components.firewalla_local.const")
     with _frozen_rejection_clock() as clock:
         entry = MockConfigEntry(
@@ -3061,16 +3064,24 @@ async def test_coordinator_412_setup_retry_then_new_coordinator_escalates(
         assert _reauth_sources(hass) == []
         assert _rejection_since(hass, entry.entry_id) == _REJECTION_START
 
-        replacement_client = AsyncMock()
-        replacement_client.async_get_runtime_init_payload = AsyncMock(
-            side_effect=_mock_412_rejection()
-        )
-        replacement = FirewallaDataUpdateCoordinator(hass, entry, replacement_client)
         clock["now"] = _REJECTION_START + timedelta(minutes=16)
-        await replacement.async_refresh()
-        await hass.async_block_till_done()
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        assert entry.state is ConfigEntryState.NOT_LOADED
+        with (
+            patch(
+                "custom_components.firewalla_local.api.client.FirewallaApiClient.async_get_runtime_init_payload",
+                new=AsyncMock(side_effect=_mock_412_rejection()),
+            ),
+            patch(
+                "custom_components.firewalla_local.api.client.FirewallaApiClient.build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            assert not await hass.config_entries.async_setup(entry.entry_id)
+            await hass.async_block_till_done()
 
-    assert isinstance(replacement.last_exception, ConfigEntryAuthFailed)
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert _rejection_since(hass, entry.entry_id) == _REJECTION_START
     assert _reauth_sources(hass) == [SOURCE_REAUTH]
     assert _frame_warnings(caplog) == []
 
@@ -3359,18 +3370,25 @@ async def test_coordinator_ordinary_outage_never_rejects(
 async def test_coordinator_412_logs_stay_synthetic_safe(
     hass: HomeAssistant, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Test every new 412 log message carries no sensitive values."""
+    """Test 412 diagnostics carry no response body, host, key, or identifier."""
+    caplog.set_level(logging.INFO)
     caplog.set_level(logging.INFO, logger="custom_components.firewalla_local.const")
     host = "192.0.2.10"
     license_id = "license-rej-a"
+    canary_response = '{"synthetic_canary":"synthetic_rejection_body"}'
     with _frozen_rejection_clock() as clock:
-        entry = await _setup_rejection_entry(hass, host=host, license_id=license_id)
+        entry = await _setup_rejection_entry(
+            hass,
+            host=host,
+            license_id=license_id,
+            title="Firewalla (rejection-fixture)",
+        )
         coordinator = entry.runtime_data.coordinator
         with (
             patch.object(
                 coordinator.client,
                 "async_get_runtime_init_payload",
-                AsyncMock(side_effect=_mock_412_rejection()),
+                AsyncMock(side_effect=_mock_412_rejection(canary_response)),
             ),
             patch.object(
                 coordinator.client,
@@ -3379,6 +3397,7 @@ async def test_coordinator_412_logs_stay_synthetic_safe(
             ),
         ):
             await coordinator.async_refresh()
+            pre_threshold_exception = str(coordinator.last_exception)
 
         from custom_components.firewalla_local.coordinator import (
             cache_pending_pairing_init_payload,
@@ -3399,7 +3418,7 @@ async def test_coordinator_412_logs_stay_synthetic_safe(
             patch.object(
                 coordinator.client,
                 "async_get_runtime_init_payload",
-                AsyncMock(side_effect=_mock_412_rejection()),
+                AsyncMock(side_effect=_mock_412_rejection(canary_response)),
             ),
             patch.object(
                 coordinator.client,
@@ -3409,15 +3428,36 @@ async def test_coordinator_412_logs_stay_synthetic_safe(
         ):
             await coordinator.async_refresh()
             await hass.async_block_till_done()
+            post_threshold_exception = str(coordinator.last_exception)
 
-    keyword_messages = [
+    scoped_messages = [
         record.getMessage()
         for record in caplog.records
-        if record.getMessage().startswith("Firewalla local runtime ")
+        if record.name == "custom_components.firewalla_local.const"
+        or record.name.startswith("homeassistant.")
     ]
-    assert len(keyword_messages) == 3
-    for message in keyword_messages:
+    assert scoped_messages
+    for message in scoped_messages:
+        assert canary_response not in message
+        assert host not in message
+        assert entry.entry_id not in message
+        assert license_id not in message
+        assert "symmetric-key" not in message
+    for message in (
+        *(
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "custom_components.firewalla_local.const"
+            and record.getMessage().startswith("Firewalla local runtime ")
+        ),
+        pre_threshold_exception,
+        post_threshold_exception,
+    ):
         _assert_rejection_log_clean(
-            message, host=host, entry_id=entry.entry_id, license_id=license_id
+            message,
+            host=host,
+            entry_id=entry.entry_id,
+            license_id=license_id,
+            response_text=canary_response,
         )
     assert _frame_warnings(caplog) == []
