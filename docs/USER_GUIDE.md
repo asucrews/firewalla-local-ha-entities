@@ -2149,6 +2149,10 @@ permanently remove a rule from Home Assistant.
 
 - if credentials stop working, Home Assistant can trigger reauthentication with
   a fresh QR payload
+- if the box keeps rejecting the stored pairing credentials, the integration
+  keeps retrying for 15 minutes so a brief rejection can recover on its own;
+  if the rejection lasts 15 minutes or longer, Home Assistant starts the
+  reauthentication flow so a fresh QR payload can be entered
 - if the local host changes, use the integration reconfigure flow instead of
   deleting and re-adding the host
 
