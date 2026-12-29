@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -3829,18 +3830,22 @@ async def test_wifi_auto_tracker_on_switch_port_gates_presence_on_wired_option(
 
 
 async def test_tracked_client_device_removed_when_tracker_deselected(
-    hass: HomeAssistant,
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Test the tracked-client device is removed when its MAC is deselected.
 
-    Covers setup and reload with automatic discovery disabled: the device and
-    its entity record (even when user-disabled) are removed, single-owner
-    devices are deleted on the new device model and only unlinked on the legacy
-    one, and the router device plus unrelated foreign devices survive untouched.
+    Covers setup and a deselect reload with automatic discovery disabled: the
+    reload itself removes the entity record (even when user-disabled) with the
+    original records present, single-owner devices are deleted on the new
+    device model and only unlinked on the legacy one, the disabled router
+    sibling survives, and the router device plus unrelated foreign devices
+    survive untouched with no deprecation reports.
     """
     from custom_components.firewalla_local.helpers.device_registry import (
         device_belongs_to_entry,
     )
+
+    caplog.set_level(logging.WARNING, logger="homeassistant.helpers.frame")
 
     foreign_entry = MockConfigEntry(domain="upnp", unique_id="foreign-tracker-owner")
     foreign_entry.add_to_hass(hass)
@@ -3960,32 +3965,12 @@ async def test_tracked_client_device_removed_when_tracker_deselected(
             },
         )
 
-    await integration_manager.async_reconcile_device_tracker_entities(
-        (),
-        wifi_client_trackers_enabled=False,
-        wired_client_trackers_enabled=False,
-        known_host_macs=frozenset({"02:00:00:00:aa:01"}),
-        wifi_station_macs=frozenset(),
-    )
-    integration_manager.async_reconcile_tracked_client_devices((), ())
-    await hass.async_block_till_done()
+    # The deselect reload below performs the removal with the original device
+    # and entity records present; nothing is pruned manually first.
+    tracker_id = tracker_entry.entity_id
 
-    pruned_device = device_registry.async_get(tracked_device.id)
-    if _SINGLE_ENTRY_DEVICE_MODEL:
-        assert pruned_device is None
-    else:
-        assert pruned_device is not None
-        assert not device_belongs_to_entry(pruned_device, entry.entry_id)
-        assert device_belongs_to_entry(pruned_device, foreign_entry.entry_id)
-    assert entity_registry.async_get(tracker_entry.entity_id) is None
-    assert (
-        async_get_entry_device(device_registry, primary_identifier, entry.entry_id)
-        is not None
-    )
-    assert entity_registry.async_get(router_sibling_id) is not None
-    assert device_registry.async_get(foreign_device.id) is not None
-
-    # Reloading with the tracker still deselected keeps it gone.
+    # Deselecting the tracker reloads the entry, which removes the tracker
+    # entity and prunes its device.
     with (
         patch(
             "custom_components.firewalla_local.api.client.FirewallaApiClient.async_get_runtime_init_payload",
@@ -4009,6 +3994,13 @@ async def test_tracked_client_device_removed_when_tracker_deselected(
 
     assert entry.runtime_data is not None
 
+    # Both registry layers after the reload: the tracker entity is gone, the
+    # disabled router sibling survives still disabled, and the router device
+    # plus the unrelated foreign device are intact.
+    assert entity_registry.async_get(tracker_id) is None
+    router_sibling = entity_registry.async_get(router_sibling_id)
+    assert router_sibling is not None
+    assert router_sibling.disabled_by == er.RegistryEntryDisabler.USER
     if _SINGLE_ENTRY_DEVICE_MODEL:
         assert _tracked_client_device(hass, entry, "02:00:00:00:AA:01") is None
     else:
@@ -4021,6 +4013,13 @@ async def test_tracked_client_device_removed_when_tracker_deselected(
         is not None
     )
     assert device_registry.async_get(foreign_device.id) is not None
+
+    frame_warnings = [
+        record
+        for record in caplog.records
+        if record.name == "homeassistant.helpers.frame"
+    ]
+    assert frame_warnings == []
 
 
 def _bb_host(mac: str, name: str | None = "Test Client") -> FirewallaHostRuntime:

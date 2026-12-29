@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
@@ -3622,18 +3624,22 @@ def _synthetic_ap_payload(*, with_ap: bool) -> dict[str, object]:
 
 
 async def test_ap_device_removed_when_ap_disappears(
-    hass: HomeAssistant,
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Test the AP device is removed when the AP disappears from the payload.
 
-    Covers setup and reload with the AP gone: the device and its entity record
-    (even when user-disabled) are removed, single-owner devices are deleted on
-    the new device model and only unlinked on the legacy one, and the router
-    device plus unrelated foreign devices survive untouched.
+    Covers setup and a no-AP reload: the reload itself removes the entity
+    record (even when user-disabled) with the original records present,
+    single-owner devices are deleted on the new device model and only
+    unlinked on the legacy one, the disabled router sibling survives, and
+    the router device plus unrelated foreign devices survive untouched with
+    no deprecation reports.
     """
     from custom_components.firewalla_local.helpers.device_registry import (
         device_belongs_to_entry,
     )
+
+    caplog.set_level(logging.WARNING, logger="homeassistant.helpers.frame")
 
     foreign_entry = MockConfigEntry(domain="upnp", unique_id="foreign-ap-owner")
     foreign_entry.add_to_hass(hass)
@@ -3735,26 +3741,10 @@ async def test_ap_device_removed_when_ap_disappears(
             identifiers={ap_identifier},
         )
 
-    integration_manager.async_reconcile_ap_devices(())
-    await integration_manager.async_reconcile_ap_entities(())
-    await hass.async_block_till_done()
+    # The no-AP reload below performs the removal with the original device
+    # and entity records present; nothing is pruned manually first.
 
-    pruned_device = device_registry.async_get(ap_device.id)
-    if _SINGLE_ENTRY_DEVICE_MODEL:
-        assert pruned_device is None
-    else:
-        assert pruned_device is not None
-        assert not device_belongs_to_entry(pruned_device, entry.entry_id)
-        assert device_belongs_to_entry(pruned_device, foreign_entry.entry_id)
-    assert entity_registry.async_get(ap_entity_id) is None
-    assert (
-        async_get_entry_device(device_registry, primary_identifier, entry.entry_id)
-        is not None
-    )
-    assert entity_registry.async_get(router_sibling_id) is not None
-    assert device_registry.async_get(foreign_device.id) is not None
-
-    # Reloading with the AP still absent keeps it gone and the router alive.
+    # Reloading with the AP absent removes its entity and prunes its device.
     payload_holder["payload"] = _synthetic_ap_payload(with_ap=False)
     with (
         patch(
@@ -3769,6 +3759,13 @@ async def test_ap_device_removed_when_ap_disappears(
         assert await hass.config_entries.async_reload(entry.entry_id)
         await hass.async_block_till_done()
 
+    # Both registry layers after the reload: the AP entity is gone, the
+    # disabled router sibling survives still disabled, and the router device
+    # plus the unrelated foreign device are intact.
+    assert entity_registry.async_get(ap_entity_id) is None
+    router_sibling = entity_registry.async_get(router_sibling_id)
+    assert router_sibling is not None
+    assert router_sibling.disabled_by == er.RegistryEntryDisabler.USER
     if _SINGLE_ENTRY_DEVICE_MODEL:
         assert (
             async_get_entry_device(device_registry, ap_identifier, entry.entry_id)
@@ -3784,3 +3781,10 @@ async def test_ap_device_removed_when_ap_disappears(
         is not None
     )
     assert device_registry.async_get(foreign_device.id) is not None
+
+    frame_warnings = [
+        record
+        for record in caplog.records
+        if record.name == "homeassistant.helpers.frame"
+    ]
+    assert frame_warnings == []
