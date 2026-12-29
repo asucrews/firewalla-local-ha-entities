@@ -1,7 +1,7 @@
 # Firewalla Local upstream parity (Direction 1, Attributes → Entities)
 
 - Planned 2026-12-28 by Codex `gpt-6.3-astra` (high). Both Claude planning routes had exhausted their quotas.
-- Status — U1–U4 confirmed by the user on 2026-12-28. Step 3a plan review APPROVED by Antigravity Gemini 4 Hydrogen (high) on 2026-12-28 (0 blocking findings, 3 non-blocking notes recorded below). Authorized to implement Phase 1 (CP1). CP1 approved. CP2 R1 changes requested; the T6 fixup is authorized (see T6 and Review log).
+- Status — All 5 checkpoints (CP1–CP5, T1–T11) APPROVED and Step 6a whole-branch pre-merge review READY TO MERGE on `fix/2-13-2-upstream-parity` (2026-12-28). Merge, push, release publication, and V5 live post-install verification await user authorization.
 - Source — `ccpk1/firewalla-local-ha` main at `ba289e3bcecf8242e998c37faabe97eda735e3eb`.
 - Target — `asucrews/firewalla-local-ha` at `8eb35741c4e04843655fa898c9c6838c69550a71` (tag `2.13.1`).
 - Common ancestor — `057539578959f33138772cd35b1918714d3f36ff`. PR numbers below refer to upstream unless marked fork.
@@ -438,3 +438,31 @@ tracks deferred checks and closes the authorized issue and this plan only when c
     closes the pre-existing exposure of direct-MAC targets and scope MACs at `8eb3574`, using the
     snapshot's existing policy rather than a new list. Next: implementer fixup, then a fresh CP2 R2
     (Gemini pre-review, Codex review, Muse Wonder second review).
+- 2026-12-28 — **CP2 R2 (`f92f9f5`): APPROVED.** Pre-review R2 (Antigravity Gemini 4 Hydrogen, high):
+  ready for reviewer. Primary review R2 (Codex `gpt-6.3-astra`, high): APPROVED (0 blocking; P1 & P2
+  verified resolved). Second review R2 (Muse Wonder 1.0, high): CONCUR (0 blocking). Phase 3 released.
+- 2026-12-28 — **CP3 R1 (`7ecd14b`, `f1c3b39`, `e15c1ad`, `9063949`): CHANGES REQUESTED** → **CP3 R2
+  (`b7cdcea`, `b9f2280`): APPROVED.** Pre-review R1 (Gemini 4 Hydrogen, high) caught T7 floor-lane
+  assertions, HA 2026.12.4 attached-auto `device_id` loss, and HA 2026.12.4 same-entry MAC collision;
+  fixed in `e15c1ad` + `9063949` and passed Pre-review R2. Primary review R1 (Codex, high) & Second
+  review R1 (Muse Wonder 1.0, high) flagged HA 2026.12.4 `DeviceInfo` subscript deprecation and
+  post-reload T7 assertions; fixed in `b7cdcea` (constructor-passed `connections`) + `b9f2280`
+  (reload-driven removal with two-layer assertions). Pre-review R3 (Gemini 4 Hydrogen, high): ready
+  for reviewer (0 frame warnings on 2026.12.4). Primary review R2 (Codex, high): APPROVED (0 blocking).
+  Second review R2 (Muse Wonder 1.0, high): CONCUR (0 blocking). Phase 4 released.
+- 2026-12-28 — **CP4 R1 (`2e33a3f`, `2b5d24e`): CHANGES REQUESTED** → **CP4 R2 (`e2be220`): APPROVED.**
+  Pre-review R1 (Gemini 4 Hydrogen, high) caught raw 412 `err` interpolation in `UpdateFailed`; fixed
+  in `2b5d24e` and passed Pre-review R2. Primary review R1 (Codex, high) flagged raw 412 response in
+  `FirewallaLocalRuntimeNotReadyError` DEBUG tracebacks and privacy-test window reset; Muse Wonder 1.0
+  concurred with the same traceback note. Fixed in `e2be220` (body-free client 412 error + full DEBUG
+  traceback privacy test across `UpdateFailed` -> `ConfigEntryAuthFailed` -> recovery). Pre-review R3
+  (Gemini 4 Hydrogen, high): ready for reviewer. Primary review R2 (Codex, high): APPROVED (0 blocking).
+  Second review R2 (Muse Wonder 1.0, high): CONCUR (0 blocking). Phase 5 released.
+- 2026-12-28 — **CP5 (`e458961`, `38d368e`): APPROVED.** Pre-review (Muse Ember 1.1, medium): ready
+  for reviewer. Primary review (Antigravity Gemini 4 Hydrogen, high): APPROVED (0 blocking; versions
+  aligned to `2.13.2`, 2.13.1 plan archived with completion note, V4 synthetic inventory diff clean).
+- 2026-12-28 — **Step 6a Whole-Branch Pre-Merge Review (`8eb3574..38d368e`, Antigravity Gemini 4
+  Hydrogen, high): READY TO MERGE** (0 blocking findings; 1,115 passed / 2 skipped on Python 3.14 +
+  HA 2026.10.4; 955 passed on Python 3.13 + HA 2025.10.0; `mypy` clean + 8/8 probe cases with 0 frame
+  warnings on HA 2026.12.4; zero upstream example tokens; zero `61ef6a3` attribute-folding leakage).
+  Pending: user authorization to merge/push/release, then V5 live post-install verification.
