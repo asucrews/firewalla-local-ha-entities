@@ -4159,10 +4159,16 @@ async def test_picked_tracker_declares_tracked_client_device_info(
         entry.entry_id,
     )
     assert device is not None
-    # Older Cores pin the ScannerEntity device-info property to None, so the
-    # declared MAC connection is never applied to the manager-owned device
-    # there; Core 2026.11+ adds it when it links the tracker.
-    assert device.connections == set()
+    from homeassistant.components.device_tracker import ScannerEntity  # type: ignore[attr-defined]
+
+    if "device_info" in ScannerEntity.__dict__:
+        # Older Cores pin the ScannerEntity device-info property to None, so
+        # the declared MAC connection is never applied to the
+        # manager-owned device there.
+        assert device.connections == set()
+    else:
+        # Core 2026.11+ applies the declaration when it links the tracker.
+        assert device.connections == {(dr.CONNECTION_NETWORK_MAC, "02:00:00:00:bb:01")}
     assert device.manufacturer == "Firewalla"
     assert device.model == "Tracked client"
     assert device.name == "Test Picked"
@@ -4224,7 +4230,7 @@ async def test_standalone_auto_tracker_declares_empty_device_info(
 async def test_auto_tracker_keeps_existing_device_link(
     hass: HomeAssistant,
 ) -> None:
-    """An empty declaration never reassigns a pre-existing automatic link."""
+    """A re-declared device never reassigns a pre-existing automatic link."""
     from custom_components.firewalla_local.device_tracker import FirewallaDeviceTracker
 
     entry = _tracker_entry(hass, wifi=True)
@@ -4251,11 +4257,121 @@ async def test_auto_tracker_keeps_existing_device_link(
         await hass.async_block_till_done()
 
     tracker = FirewallaDeviceTracker(entry, "02:00:00:00:BB:03")
-    assert tracker._attr_device_info == {}
+    assert tracker._attr_device_info == {
+        "connections": {(dr.CONNECTION_NETWORK_MAC, "02:00:00:00:bb:03")}
+    }
+    assert "name" not in tracker._attr_device_info
 
     entity_entry = _device_tracker_registry_entry(hass, entry.entry_id)
     assert entity_entry.device_id == linked_device.id
     assert device_registry.async_get(linked_device.id) is not None
+
+
+async def test_auto_tracker_declares_identifiers_of_owned_device(
+    hass: HomeAssistant,
+) -> None:
+    """An automatic tracker re-declares its owned device by identifier.
+
+    A same-entry device that already carries identifiers is re-declared by
+    identifier without a name, so the Core preserves the link and never
+    renames the device.
+    """
+    from custom_components.firewalla_local.device_tracker import FirewallaDeviceTracker
+
+    entry = _tracker_entry(hass, wifi=True)
+    device_registry = dr.async_get(hass)
+    linked_device = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, "auto_owned")},
+        connections={(dr.CONNECTION_NETWORK_MAC, "02:00:00:00:bb:0b")},
+        name="Auto Owned",
+    )
+    entity_registry = er.async_get(hass)
+    entity_registry.async_get_or_create(
+        "device_tracker",
+        DOMAIN,
+        f"{entry.entry_id}_02:00:00:00:BB:0B_device_tracker",
+        config_entry=entry,
+        device_id=linked_device.id,
+    )
+
+    host = _bb_host("02:00:00:00:BB:0B", "Test Owned")
+    with _tracker_setup_patches(
+        _wifi_payload("02:00:00:00:BB:0B"), _snapshot_with_hosts(host, _box_host())
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    tracker = FirewallaDeviceTracker(entry, "02:00:00:00:BB:0B")
+    assert tracker._attr_device_info == {"identifiers": {(DOMAIN, "auto_owned")}}
+    assert "name" not in tracker._attr_device_info
+
+    entity_entry = _device_tracker_registry_entry(hass, entry.entry_id)
+    assert entity_entry.device_id == linked_device.id
+    # The declaration carries no name; on older Cores the legacy
+    # ScannerEntity add hook still renames a connection-matched device to
+    # the MAC, which is Core behavior the declaration does not cause.
+    assert device_registry.async_get(linked_device.id) is not None
+
+
+@pytest.mark.skipif(
+    _SINGLE_ENTRY_DEVICE_MODEL,
+    reason=(
+        "Legacy shared automatic links only apply when DeviceEntry "
+        "supports multiple config entries (HA < 2026.10)"
+    ),
+)
+async def test_auto_tracker_keeps_legacy_shared_device_link(
+    hass: HomeAssistant,
+) -> None:
+    """A re-declared device preserves a legacy shared automatic link.
+
+    The already-linked shared device keeps both config entries, the
+    declaration carries its identifiers without a name, and the entity
+    stays attached to it.
+    """
+    from custom_components.firewalla_local.device_tracker import FirewallaDeviceTracker
+
+    entry = _tracker_entry(hass, wifi=True)
+    foreign_entry = MockConfigEntry(domain="upnp", unique_id="foreign-shared-owner")
+    foreign_entry.add_to_hass(hass)
+    device_registry = dr.async_get(hass)
+    linked_device = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, "auto_shared")},
+        connections={(dr.CONNECTION_NETWORK_MAC, "02:00:00:00:bb:0c")},
+        name="Auto Shared",
+    )
+    device_registry.async_get_or_create(
+        config_entry_id=foreign_entry.entry_id,
+        identifiers={(DOMAIN, "auto_shared")},
+    )
+    entity_registry = er.async_get(hass)
+    entity_registry.async_get_or_create(
+        "device_tracker",
+        DOMAIN,
+        f"{entry.entry_id}_02:00:00:00:BB:0C_device_tracker",
+        config_entry=entry,
+        device_id=linked_device.id,
+    )
+
+    host = _bb_host("02:00:00:00:BB:0C", "Test Shared")
+    with _tracker_setup_patches(
+        _wifi_payload("02:00:00:00:BB:0C"), _snapshot_with_hosts(host, _box_host())
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    tracker = FirewallaDeviceTracker(entry, "02:00:00:00:BB:0C")
+    assert tracker._attr_device_info == {"identifiers": {(DOMAIN, "auto_shared")}}
+    assert "name" not in tracker._attr_device_info
+
+    entity_entry = _device_tracker_registry_entry(hass, entry.entry_id)
+    assert entity_entry.device_id == linked_device.id
+    shared_device = device_registry.async_get(linked_device.id)
+    assert shared_device is not None
+    assert device_belongs_to_entry(shared_device, entry.entry_id)
+    assert device_belongs_to_entry(shared_device, foreign_entry.entry_id)
 
 
 async def test_picking_auto_tracked_host_links_tracked_client_device(
@@ -4302,7 +4418,16 @@ async def test_picking_auto_tracked_host_links_tracked_client_device(
         entry.entry_id,
     )
     assert device is not None
-    assert device.connections == set()
+    from homeassistant.components.device_tracker import ScannerEntity  # type: ignore[attr-defined]
+
+    if "device_info" in ScannerEntity.__dict__:
+        # Older Cores pin the ScannerEntity device-info property to None, so
+        # the declared MAC connection is never applied to the
+        # manager-owned device there.
+        assert device.connections == set()
+    else:
+        # Core 2026.11+ applies the declaration when it links the tracker.
+        assert device.connections == {(dr.CONNECTION_NETWORK_MAC, "02:00:00:00:bb:04")}
     assert after.device_id == device.id
     expected_identifier = manager.build_tracked_client_device_identifier(
         "02:00:00:00:BB:04"
@@ -4606,6 +4731,15 @@ async def test_picked_tracker_with_same_entry_connection_conflict(
         await hass.async_block_till_done()
 
     manager = entry.runtime_data.integration_manager
+    from custom_components.firewalla_local.device_tracker import FirewallaDeviceTracker
+
+    conflicted = FirewallaDeviceTracker(entry, "02:00:00:00:BB:09")
+    assert (
+        manager.build_tracked_client_device_identifier("02:00:00:00:BB:09")
+        in conflicted._attr_device_info["identifiers"]
+    )
+    assert "connections" not in conflicted._attr_device_info
+
     tracked = _tracked_client_device(hass, entry, "02:00:00:00:BB:09")
     assert tracked is not None
     assert tracked.identifiers == {
@@ -4640,6 +4774,76 @@ async def test_picked_tracker_with_same_entry_connection_conflict(
         async_get_entry_device(device_registry, primary_identifier, entry.entry_id)
         is not None
     )
+
+
+async def test_picked_tracker_omits_connection_for_live_ap_holder(
+    hass: HomeAssistant,
+) -> None:
+    """A picked tracker omits the MAC already owned by a live AP device.
+
+    The manager-reconciled AP device keeps its connection, the declaration
+    carries only the tracked identifiers, and the entity still links to the
+    tracked-client device.
+    """
+    from custom_components.firewalla_local.device_tracker import FirewallaDeviceTracker
+    from custom_components.firewalla_local.managers.wireless_manager import (
+        FirewallaAccessPoint,
+    )
+
+    entry = _tracker_entry(hass, picked=("02:00:00:00:BB:0D",))
+    host = _bb_host("02:00:00:00:BB:0D", "Test AP Conflict")
+    with _tracker_setup_patches(
+        _wifi_payload(), _snapshot_with_hosts(host, _box_host())
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.runtime_data is not None
+    manager = entry.runtime_data.integration_manager
+    manager.async_reconcile_ap_devices(
+        (
+            FirewallaAccessPoint(
+                asset_id="02:00:00:00:BB:0D",
+                name="Sync AP",
+                model="fwap-D",
+                channel_5g=None,
+                channel_2g=None,
+                led=None,
+                tx_power=None,
+                country=None,
+                mesh_mode=None,
+                timezone=None,
+                pause_wifi=None,
+                disable_acl=None,
+                client_count=None,
+            ),
+        )
+    )
+    await hass.async_block_till_done()
+
+    device_registry = dr.async_get(hass)
+    ap_device = async_get_entry_device(
+        device_registry,
+        manager.build_ap_device_identifier("02:00:00:00:BB:0D"),
+        entry.entry_id,
+    )
+    assert ap_device is not None
+    assert (dr.CONNECTION_NETWORK_MAC, "02:00:00:00:bb:0d") in set(
+        ap_device.connections
+    )
+
+    conflicted = FirewallaDeviceTracker(entry, "02:00:00:00:BB:0D")
+    assert (
+        manager.build_tracked_client_device_identifier("02:00:00:00:BB:0D")
+        in conflicted._attr_device_info["identifiers"]
+    )
+    assert "connections" not in conflicted._attr_device_info
+
+    tracked = _tracked_client_device(hass, entry, "02:00:00:00:BB:0D")
+    assert tracked is not None
+    entity_entry = _device_tracker_registry_entry(hass, entry.entry_id)
+    assert entity_entry.device_id == tracked.id
+    assert device_registry.async_get(ap_device.id) is not None
 
 
 async def test_tracker_user_customizations_survive_reload(

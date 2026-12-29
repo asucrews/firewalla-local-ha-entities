@@ -34,6 +34,7 @@ from ..const import (
     PLATFORM_SWITCH,
 )
 from ..helpers.device_registry import (
+    async_get_entry_device,
     async_remove_entry_device,
     device_belongs_to_entry,
     find_other_device_with_connection,
@@ -3002,19 +3003,46 @@ class FirewallaIntegrationManager(FirewallaBaseManager):
 
         Selected (picked) device trackers declare this so Core 2026.11+ links
         them to the manager-owned tracked-client device instead of building a
-        default one. The MAC connection, name fallback and serial mirror the
-        manager-owned device exactly, so the declaration never renames,
-        reassigns or duplicates it.
+        default one. The MAC connection is only declared when no other
+        device of the same config entry already owns it, so the declaration
+        never collides with (or deletes) a live asset device or a stale
+        holder; the tracker still links through the stable identifier. The
+        name fallback and serial mirror the manager-owned device exactly, so
+        the declaration never renames, reassigns or duplicates it.
         """
         formatted_mac = dr.format_mac(mac)
-        return DeviceInfo(
-            identifiers={self.build_tracked_client_device_identifier(mac)},
-            connections={(dr.CONNECTION_NETWORK_MAC, formatted_mac)},
+        identifier = self.build_tracked_client_device_identifier(mac)
+        connection = (dr.CONNECTION_NETWORK_MAC, formatted_mac)
+        device_registry = dr.async_get(self.coordinator.hass)
+        existing_tracked = async_get_entry_device(
+            device_registry, identifier, self.entry.entry_id
+        )
+        conflicting = find_other_device_with_connection(
+            device_registry,
+            connection,
+            existing_tracked.id if existing_tracked is not None else "",
+            config_entry_id=self.entry.entry_id,
+        )
+        info: DeviceInfo = DeviceInfo(
+            identifiers={identifier},
             manufacturer=MANUFACTURER,
             model=_TRACKED_CLIENT_DEVICE_MODEL,
             name=self._build_tracked_client_device_name(mac, host),
             serial_number=formatted_mac,
         )
+        if conflicting is None:
+            info["connections"] = {connection}
+        else:
+            key = ("tracked_client", formatted_mac)
+            if key not in self._logged_skipped_macs:
+                self._logged_skipped_macs.add(key)
+                LOGGER.debug(
+                    "Skipping MAC connection for tracked client %s; "
+                    "already owned by device %s",
+                    formatted_mac,
+                    conflicting.id,
+                )
+        return info
 
     def async_ensure_primary_device(self) -> dr.DeviceEntry:
         """Ensure the primary Firewalla device exists in the device registry."""

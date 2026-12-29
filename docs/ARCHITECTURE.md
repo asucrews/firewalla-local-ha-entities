@@ -496,10 +496,14 @@ Rules:
 	selection, preserve while selected but temporarily missing, and remove device
 	registry linkage when the client is no longer managed by the config entry
 - selected (picked) trackers must declare the manager-built device info so the
-	Core links them to the manager-owned tracked-client device; standalone
-	automatic trackers must declare an empty device info so the Core builds no
-	device for them and never merges, reassigns, or duplicates the household
-	device identities
+	Core links them to the manager-owned tracked-client device, omitting the
+	MAC connection whenever another device of the same config entry already
+	owns it so the declaration never collides with or deletes that device;
+	automatic trackers with a pre-existing device link must re-declare that
+	device's keys (identifiers preferred, otherwise connections) without a
+	name so the Core preserves the link, while standalone automatic trackers
+	must declare an empty device info so the Core builds no device for them
+	and never merges, reassigns, or duplicates the household device identities
 
 Implementation guidance:
 
