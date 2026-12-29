@@ -48,18 +48,23 @@ async def test_local_runtime_412_raises_not_ready_error() -> None:
             device_name="Home Assistant",
         )
 
+        canary_response = '{"synthetic_canary":"synthetic_rejection_body"}'
         with (
             patch.object(
                 client,
                 "_async_post_local_payload",
-                AsyncMock(return_value=(412, '{"error":{}}')),
+                AsyncMock(return_value=(412, canary_response)),
             ),
             pytest.raises(
                 FirewallaLocalRuntimeNotReadyError,
                 match="did not accept the pairing credentials",
-            ),
+            ) as excinfo,
         ):
             await client.async_get_runtime_init_payload()
+
+        error_text = str(excinfo.value)
+        assert "(HTTP 412)" in error_text
+        assert canary_response not in error_text
 
 
 @pytest.mark.asyncio

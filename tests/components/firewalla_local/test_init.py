@@ -1534,7 +1534,28 @@ def _mock_412_rejection(
     )
 
 
-def _rejection_entry_data(host: str, license_id: str) -> dict[str, object]:
+def _client_412_rejection(client, response_text: str):
+    """Return a refresh failure through the real client response parser."""
+
+    async def _raise_rejection() -> None:
+        with patch.object(
+            client,
+            "_async_post_local_payload",
+            AsyncMock(return_value=(412, response_text)),
+        ):
+            await client._async_send_local_message_data(
+                message_type="synthetic",
+                data={},
+                target="synthetic",
+            )
+        pytest.fail("The synthetic 412 response did not raise")
+
+    return _raise_rejection
+
+
+def _rejection_entry_data(
+    host: str, license_id: str, symmetric_key: str | None = None
+) -> dict[str, object]:
     """Return synthetic entry data for one rejection-window entry."""
     short_id = license_id.rsplit("-", 1)[-1]
     return {
@@ -1543,7 +1564,7 @@ def _rejection_entry_data(host: str, license_id: str) -> dict[str, object]:
         CONF_GID: f"gid-{short_id}",
         CONF_EID: f"eid-{short_id}",
         CONF_AID: f"aid-{short_id}",
-        CONF_SYMMETRIC_KEY: f"symmetric-key-{short_id}",
+        CONF_SYMMETRIC_KEY: symmetric_key or f"symmetric-key-{short_id}",
     }
 
 
@@ -1561,13 +1582,18 @@ def _frozen_rejection_clock(
 
 
 async def _setup_rejection_entry(
-    hass: HomeAssistant, *, host: str, license_id: str, title: str | None = None
+    hass: HomeAssistant,
+    *,
+    host: str,
+    license_id: str,
+    title: str | None = None,
+    symmetric_key: str | None = None,
 ) -> MockConfigEntry:
     """Set up one entry with a valid runtime payload."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         title=title or f"Firewalla ({host})",
-        data=_rejection_entry_data(host, license_id),
+        data=_rejection_entry_data(host, license_id, symmetric_key),
     )
     entry.add_to_hass(hass)
     with (
@@ -1618,12 +1644,14 @@ def _assert_rejection_log_clean(
     entry_id: str,
     license_id: str,
     response_text: str = '{"error":{}}',
+    symmetric_key: str | None = None,
 ) -> None:
     """Assert one 412 log line carries no host, body, key, or identifier."""
     for token in (
         host,
         entry_id,
         license_id,
+        *((symmetric_key,) if symmetric_key else ()),
         "symmetric-key",
         "gid-",
         "eid-",
@@ -3371,24 +3399,31 @@ async def test_coordinator_412_logs_stay_synthetic_safe(
     hass: HomeAssistant, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Test 412 diagnostics carry no response body, host, key, or identifier."""
-    caplog.set_level(logging.INFO)
-    caplog.set_level(logging.INFO, logger="custom_components.firewalla_local.const")
+    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.DEBUG, logger="custom_components.firewalla_local.const")
     host = "192.0.2.10"
     license_id = "license-rej-a"
     canary_response = '{"synthetic_canary":"synthetic_rejection_body"}'
+    canary_key = "synthetic-rejection-key-0123456789abcdef"
     with _frozen_rejection_clock() as clock:
         entry = await _setup_rejection_entry(
             hass,
             host=host,
             license_id=license_id,
             title="Firewalla (rejection-fixture)",
+            symmetric_key=canary_key,
         )
+        caplog.clear()
         coordinator = entry.runtime_data.coordinator
         with (
             patch.object(
                 coordinator.client,
                 "async_get_runtime_init_payload",
-                AsyncMock(side_effect=_mock_412_rejection(canary_response)),
+                AsyncMock(
+                    side_effect=_client_412_rejection(
+                        coordinator.client, canary_response
+                    )
+                ),
             ),
             patch.object(
                 coordinator.client,
@@ -3397,7 +3432,32 @@ async def test_coordinator_412_logs_stay_synthetic_safe(
             ),
         ):
             await coordinator.async_refresh()
-            pre_threshold_exception = str(coordinator.last_exception)
+            pre_threshold_exception = coordinator.last_exception
+            assert isinstance(pre_threshold_exception, UpdateFailed)
+            assert _rejection_since(hass, entry.entry_id) == _REJECTION_START
+
+        clock["now"] = _REJECTION_START + timedelta(minutes=20)
+        with (
+            patch.object(
+                coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(
+                    side_effect=_client_412_rejection(
+                        coordinator.client, canary_response
+                    )
+                ),
+            ),
+            patch.object(
+                coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await coordinator.async_refresh()
+            await hass.async_block_till_done()
+            post_threshold_exception = coordinator.last_exception
+            assert isinstance(post_threshold_exception, ConfigEntryAuthFailed)
+            assert _rejection_since(hass, entry.entry_id) == _REJECTION_START
 
         from custom_components.firewalla_local.coordinator import (
             cache_pending_pairing_init_payload,
@@ -3412,26 +3472,11 @@ async def test_coordinator_412_logs_stay_synthetic_safe(
             ),
         ):
             await coordinator.async_refresh()
+            assert coordinator.last_update_success
 
-        clock["now"] = _REJECTION_START + timedelta(minutes=20)
-        with (
-            patch.object(
-                coordinator.client,
-                "async_get_runtime_init_payload",
-                AsyncMock(side_effect=_mock_412_rejection(canary_response)),
-            ),
-            patch.object(
-                coordinator.client,
-                "build_runtime_snapshot",
-                return_value=_mock_snapshot(),
-            ),
-        ):
-            await coordinator.async_refresh()
-            await hass.async_block_till_done()
-            post_threshold_exception = str(coordinator.last_exception)
-
+    formatter = logging.Formatter()
     scoped_messages = [
-        record.getMessage()
+        formatter.format(record)
         for record in caplog.records
         if record.name == "custom_components.firewalla_local.const"
         or record.name.startswith("homeassistant.")
@@ -3442,16 +3487,17 @@ async def test_coordinator_412_logs_stay_synthetic_safe(
         assert host not in message
         assert entry.entry_id not in message
         assert license_id not in message
+        assert canary_key not in message
         assert "symmetric-key" not in message
     for message in (
         *(
-            record.getMessage()
+            formatter.format(record)
             for record in caplog.records
             if record.name == "custom_components.firewalla_local.const"
             and record.getMessage().startswith("Firewalla local runtime ")
         ),
-        pre_threshold_exception,
-        post_threshold_exception,
+        str(pre_threshold_exception),
+        str(post_threshold_exception),
     ):
         _assert_rejection_log_clean(
             message,
@@ -3459,5 +3505,6 @@ async def test_coordinator_412_logs_stay_synthetic_safe(
             entry_id=entry.entry_id,
             license_id=license_id,
             response_text=canary_response,
+            symmetric_key=canary_key,
         )
     assert _frame_warnings(caplog) == []

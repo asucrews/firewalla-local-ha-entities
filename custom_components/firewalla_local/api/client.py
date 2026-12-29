@@ -598,8 +598,8 @@ class FirewallaApiClient:
 
         if response_status == 412:
             raise FirewallaLocalRuntimeNotReadyError(
-                "Firewalla local runtime did not accept the pairing credentials: "
-                f"HTTP {response_status}: {response_text}"
+                "Firewalla local runtime did not accept the pairing credentials "
+                f"(HTTP {response_status})"
             )
 
         if response_status != 200:
