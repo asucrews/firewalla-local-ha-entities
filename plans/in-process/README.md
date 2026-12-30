@@ -12,6 +12,10 @@ and rename the main plan to `INITIATIVE_NAME_COMPLETED.md`.
 
 ## Recent completions, newest first
 
+- *2.13.1 Review Clean-ups (#24)*, archived for 2.13.2 —
+  `plans/completed/FIREWALLA_LOCAL_2_13_1_CLEANUPS_24_COMPLETED.md` (code-review
+  completion and the `2.13.1` release marker; the planned after-install V4 check
+  has no recorded result).
 - *Time and Derived State*, closed 2026-10-06 —
   `plans/completed/FIREWALLA_LOCAL_TIME_AND_DERIVED_STATE_COMPLETED.md` (the plan, all
   five phases complete) and

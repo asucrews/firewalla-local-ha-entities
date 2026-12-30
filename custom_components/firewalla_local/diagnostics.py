@@ -15,6 +15,7 @@ from .const import (
     CONF_GID,
     CONF_HOST,
     CONF_LICENSE,
+    CONF_SELECTED_RULE_TEMPLATES,
     CONF_SYMMETRIC_KEY,
     CONF_WATCHED_DEVICES,
     CONF_WATCHED_USERS,
@@ -46,9 +47,21 @@ async def async_get_config_entry_diagnostics(
 ) -> dict[str, object]:
     """Return diagnostics for a config entry."""
     coordinator = entry.runtime_data.coordinator
+    entry_options = async_redact_data(dict(entry.options), TO_REDACT_OPTIONS)
+    # Stored switch templates carry the same rule names, targets and scopes as
+    # the snapshot's policy rules, so they run through that same key policy
+    # rather than publishing household identifiers in diagnostics.
+    selected_templates = entry_options.get(CONF_SELECTED_RULE_TEMPLATES)
+    if isinstance(selected_templates, list):
+        entry_options[CONF_SELECTED_RULE_TEMPLATES] = [
+            redact_runtime_snapshot(template)
+            if isinstance(template, dict)
+            else template
+            for template in selected_templates
+        ]
     return {
         "entry_data": async_redact_data(dict(entry.data), TO_REDACT),
-        "entry_options": async_redact_data(dict(entry.options), TO_REDACT_OPTIONS),
+        "entry_options": entry_options,
         # The normalized snapshot names the household's people and devices, so it
         # is redacted by shape rather than dropped: the counts and the box's own
         # object ids are what make a report diagnosable.

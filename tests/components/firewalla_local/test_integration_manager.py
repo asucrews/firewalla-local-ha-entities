@@ -2135,3 +2135,151 @@ def test_get_networks_keep_the_transport_behind_each_lossy_kind() -> None:
         "bond"
     )
     assert by_uuid["00000000-0000-0000-0000-000000000004"].interface_category == "phy"
+
+
+@pytest.mark.asyncio
+async def test_async_set_host_policy_matches_normalized_resolution() -> None:
+    """The optimistic write decodes policy exactly like the read path.
+
+    The client normalizer and the manager's optimistic update share the
+    resolvers, so writing one policy block lands the same Monitoring and
+    Emergency Access values a poll of the same block would publish.
+    """
+    from custom_components.firewalla_local.utils.host_policy import (
+        resolve_host_policy_emergency_access,
+        resolve_host_policy_monitoring,
+    )
+
+    policy: dict[str, object] = {
+        "monitor": "false",
+        "acl": False,
+        "aclTimer": {"state": "true", "time": 1796188308.9},
+    }
+    manager, host_manager, set_updated = _manager_with_hosts(
+        _host_snapshot(
+            monitoring=True,
+            emergency_access=False,
+            emergency_access_until=None,
+        )
+    )
+    manager.client.async_set_host_policy = AsyncMock(return_value={"ok": True})
+
+    result = await manager.async_set_host_policy("12:A9:78:EB:EA:02", policy)
+
+    assert result == {"ok": True}
+    manager.client.async_set_host_policy.assert_awaited_once_with(
+        "12:A9:78:EB:EA:02", policy
+    )
+    expected_monitoring = resolve_host_policy_monitoring(policy)
+    expected_emergency = resolve_host_policy_emergency_access(policy)
+    assert expected_monitoring is False
+    assert expected_emergency == (True, 1796188308)
+    host = host_manager.get_host("12:A9:78:EB:EA:02")
+    assert host is not None
+    assert host.monitoring is expected_monitoring
+    assert (host.emergency_access, host.emergency_access_until) == expected_emergency
+    assert manager.coordinator.data.hosts[0] == host
+    # One republish per changed key group: monitoring, then Emergency Access.
+    assert set_updated.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_async_set_host_policy_partial_update_changes_only_supplied_keys() -> (
+    None
+):
+    """A write carrying one key leaves the other toggle at its old value."""
+    manager, host_manager, _ = _manager_with_hosts(
+        _host_snapshot(
+            monitoring=True,
+            emergency_access=True,
+            emergency_access_until=1796188308,
+        )
+    )
+    manager.client.async_set_host_policy = AsyncMock(return_value={"ok": True})
+
+    await manager.async_set_host_policy("12:A9:78:EB:EA:02", {"monitor": False})
+    host = host_manager.get_host("12:A9:78:EB:EA:02")
+    assert host is not None
+    assert host.monitoring is False
+    assert (host.emergency_access, host.emergency_access_until) == (
+        True,
+        1796188308,
+    )
+
+    await manager.async_set_host_policy("12:A9:78:EB:EA:02", {"acl": True})
+    host = host_manager.get_host("12:A9:78:EB:EA:02")
+    assert host is not None
+    assert host.monitoring is False
+    assert (host.emergency_access, host.emergency_access_until) == (False, None)
+
+
+@pytest.mark.asyncio
+async def test_async_set_host_policy_clears_a_previous_timer_without_one() -> None:
+    """Writing `acl: false` with no timer drops the previously published expiry."""
+    manager, host_manager, _ = _manager_with_hosts(
+        _host_snapshot(emergency_access=True, emergency_access_until=1796188308)
+    )
+    manager.client.async_set_host_policy = AsyncMock(return_value={"ok": True})
+
+    await manager.async_set_host_policy("12:A9:78:EB:EA:02", {"acl": False})
+
+    host = host_manager.get_host("12:A9:78:EB:EA:02")
+    assert host is not None
+    assert (host.emergency_access, host.emergency_access_until) == (True, None)
+
+
+@pytest.mark.asyncio
+async def test_async_set_host_policy_merges_only_supplied_keys_into_raw_cache() -> None:
+    """The cached raw payload keeps unmentioned policy keys after a write."""
+    manager, _, _ = _manager_with_hosts(_host_snapshot(monitoring=True))
+    manager.coordinator.last_init_payload = {
+        "hosts": [
+            {
+                "mac": "12:A9:78:EB:EA:02",
+                "policy": {"monitor": True, "tags": ["10"]},
+            }
+        ]
+    }
+    manager.client.async_set_host_policy = AsyncMock(return_value={"ok": True})
+
+    await manager.async_set_host_policy("12:A9:78:EB:EA:02", {"monitor": False})
+
+    raw_hosts = manager.coordinator.last_init_payload["hosts"]
+    assert isinstance(raw_hosts, list)
+    assert raw_hosts[0]["policy"] == {"monitor": False, "tags": ["10"]}
+
+
+@pytest.mark.asyncio
+async def test_async_set_host_policy_failed_write_leaves_snapshot_unchanged() -> None:
+    """A rejected write publishes nothing: no optimistic state, no republish."""
+    from custom_components.firewalla_local.api.exceptions import FirewallaApiError
+
+    manager, host_manager, set_updated = _manager_with_hosts(
+        _host_snapshot(monitoring=True)
+    )
+    manager.client.async_set_host_policy = AsyncMock(
+        side_effect=FirewallaApiError("boom")
+    )
+
+    with pytest.raises(FirewallaApiError):
+        await manager.async_set_host_policy("12:A9:78:EB:EA:02", {"monitor": False})
+
+    host = host_manager.get_host("12:A9:78:EB:EA:02")
+    assert host is not None
+    assert host.monitoring is True
+    assert set_updated.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_async_set_host_policy_unknown_mac_changes_nothing() -> None:
+    """A write for a missing host still succeeds upstream but updates no state."""
+    manager, _, set_updated = _manager_with_hosts(_host_snapshot(monitoring=True))
+    manager.client.async_set_host_policy = AsyncMock(return_value={"ok": True})
+
+    result = await manager.async_set_host_policy(
+        "AA:BB:CC:DD:EE:99", {"monitor": False}
+    )
+
+    assert result == {"ok": True}
+    assert manager.coordinator.data.hosts[0].monitoring is True
+    assert set_updated.call_count == 0

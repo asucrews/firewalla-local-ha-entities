@@ -3,23 +3,27 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
 from homeassistant.const import ATTR_DOMAIN, ATTR_SERVICE, EVENT_SERVICE_REGISTERED
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import ConfigEntryAuthFailed, ServiceValidationError
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.firewalla_local.api.exceptions import (
     FirewallaAuthError,
     FirewallaConnectionError,
+    FirewallaLocalRuntimeNotReadyError,
 )
 from custom_components.firewalla_local.binary_sensor import (
     FirewallaAlarmActiveBinarySensor,
@@ -1517,6 +1521,147 @@ async def test_coordinator_logs_unavailability_once_and_recovery(
     assert len(recovery_messages) == 1
 
 
+_REJECTION_START = datetime(2026, 12, 1, tzinfo=UTC)
+
+
+def _mock_412_rejection(
+    response_text: str = '{"error":{}}',
+) -> FirewallaLocalRuntimeNotReadyError:
+    """Return one synthetic stored-pairing rejection."""
+    return FirewallaLocalRuntimeNotReadyError(
+        "Firewalla local runtime did not accept the pairing credentials: "
+        f"HTTP 412: {response_text}"
+    )
+
+
+def _client_412_rejection(client, response_text: str):
+    """Return a refresh failure through the real client response parser."""
+
+    async def _raise_rejection() -> None:
+        with patch.object(
+            client,
+            "_async_post_local_payload",
+            AsyncMock(return_value=(412, response_text)),
+        ):
+            await client._async_send_local_message_data(
+                message_type="synthetic",
+                data={},
+                target="synthetic",
+            )
+        pytest.fail("The synthetic 412 response did not raise")
+
+    return _raise_rejection
+
+
+def _rejection_entry_data(
+    host: str, license_id: str, symmetric_key: str | None = None
+) -> dict[str, object]:
+    """Return synthetic entry data for one rejection-window entry."""
+    short_id = license_id.rsplit("-", 1)[-1]
+    return {
+        CONF_LICENSE: license_id,
+        CONF_HOST: host,
+        CONF_GID: f"gid-{short_id}",
+        CONF_EID: f"eid-{short_id}",
+        CONF_AID: f"aid-{short_id}",
+        CONF_SYMMETRIC_KEY: symmetric_key or f"symmetric-key-{short_id}",
+    }
+
+
+@contextmanager
+def _frozen_rejection_clock(
+    start: datetime = _REJECTION_START,
+) -> Iterator[dict[str, datetime]]:
+    """Freeze the coordinator clock so rejection windows are deterministic."""
+    clock = {"now": start}
+    with patch(
+        "custom_components.firewalla_local.coordinator.dt_util.utcnow",
+        side_effect=lambda: clock["now"],
+    ):
+        yield clock
+
+
+async def _setup_rejection_entry(
+    hass: HomeAssistant,
+    *,
+    host: str,
+    license_id: str,
+    title: str | None = None,
+    symmetric_key: str | None = None,
+) -> MockConfigEntry:
+    """Set up one entry with a valid runtime payload."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title=title or f"Firewalla ({host})",
+        data=_rejection_entry_data(host, license_id, symmetric_key),
+    )
+    entry.add_to_hass(hass)
+    with (
+        patch(
+            "custom_components.firewalla_local.api.client.FirewallaApiClient.async_get_runtime_init_payload",
+            new=AsyncMock(return_value=_mock_runtime_payload()),
+        ),
+        patch(
+            "custom_components.firewalla_local.api.client.FirewallaApiClient.build_runtime_snapshot",
+            return_value=_mock_snapshot(),
+        ),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    return entry
+
+
+def _rejection_since(hass: HomeAssistant, entry_id: str) -> datetime | None:
+    """Return the recorded first rejection for one entry."""
+    from custom_components.firewalla_local.coordinator import (
+        get_runtime_rejection_since,
+    )
+
+    return get_runtime_rejection_since(hass, entry_id)
+
+
+def _reauth_sources(hass: HomeAssistant) -> list[str]:
+    """Return the source of every in-progress flow for this integration."""
+    return [
+        flow["context"]["source"]
+        for flow in hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+    ]
+
+
+def _frame_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """Return captured frame-helper deprecation reports, if any."""
+    return [
+        record
+        for record in caplog.records
+        if record.name == "homeassistant.helpers.frame"
+    ]
+
+
+def _assert_rejection_log_clean(
+    message: str,
+    *,
+    host: str,
+    entry_id: str,
+    license_id: str,
+    response_text: str = '{"error":{}}',
+    symmetric_key: str | None = None,
+) -> None:
+    """Assert one 412 log line carries no host, body, key, or identifier."""
+    for token in (
+        host,
+        entry_id,
+        license_id,
+        *((symmetric_key,) if symmetric_key else ()),
+        "symmetric-key",
+        "gid-",
+        "eid-",
+        "aid-",
+        "412",
+        response_text,
+    ):
+        assert token not in message, token
+
+
 async def _setup_entry_for_reconcile_tests(hass: HomeAssistant) -> MockConfigEntry:
     """Set up one loaded entry with a mocked runtime payload."""
     entry = MockConfigEntry(
@@ -2653,3 +2798,713 @@ async def test_primary_device_port_mac_same_entry_clash_skipped_and_logged_once(
         else:
             assert gold_device.connections == set()
             assert "for primary Firewalla device" not in caplog.text
+
+
+async def test_coordinator_412_first_failure_starts_window(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test the first 412 records a per-entry window without reauth."""
+    caplog.set_level(logging.WARNING, logger="custom_components.firewalla_local.const")
+    with _frozen_rejection_clock():
+        entry = await _setup_rejection_entry(
+            hass, host="192.0.2.10", license_id="license-rej-a"
+        )
+        coordinator = entry.runtime_data.coordinator
+        with (
+            patch.object(
+                coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(side_effect=_mock_412_rejection()),
+            ),
+            patch.object(
+                coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await coordinator.async_refresh()
+
+    assert not coordinator.last_update_success
+    assert isinstance(coordinator.last_exception, UpdateFailed)
+    assert _rejection_since(hass, entry.entry_id) == _REJECTION_START
+    assert _reauth_sources(hass) == []
+    initial = [
+        record.getMessage()
+        for record in caplog.records
+        if "reauthentication will be requested" in record.getMessage()
+    ]
+    assert len(initial) == 1
+    _assert_rejection_log_clean(
+        initial[0],
+        host="192.0.2.10",
+        entry_id=entry.entry_id,
+        license_id="license-rej-a",
+    )
+    assert not any(
+        "starting reauthentication" in record.getMessage() for record in caplog.records
+    )
+    assert _frame_warnings(caplog) == []
+
+
+async def test_coordinator_412_below_threshold_stays_update_failed(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test a 412 just below 15 minutes still reports UpdateFailed."""
+    caplog.set_level(logging.WARNING, logger="custom_components.firewalla_local.const")
+    with _frozen_rejection_clock() as clock:
+        entry = await _setup_rejection_entry(
+            hass, host="192.0.2.10", license_id="license-rej-a"
+        )
+        coordinator = entry.runtime_data.coordinator
+        with (
+            patch.object(
+                coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(side_effect=_mock_412_rejection()),
+            ),
+            patch.object(
+                coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await coordinator.async_refresh()
+            clock["now"] = _REJECTION_START + timedelta(minutes=14, seconds=59)
+            await coordinator.async_refresh()
+
+    assert not coordinator.last_update_success
+    assert isinstance(coordinator.last_exception, UpdateFailed)
+    assert _rejection_since(hass, entry.entry_id) == _REJECTION_START
+    assert _reauth_sources(hass) == []
+    initial = [
+        record.getMessage()
+        for record in caplog.records
+        if "reauthentication will be requested" in record.getMessage()
+    ]
+    assert len(initial) == 1
+    assert not any(
+        "starting reauthentication" in record.getMessage() for record in caplog.records
+    )
+    assert _frame_warnings(caplog) == []
+
+
+async def test_coordinator_412_at_threshold_starts_reauth(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test a 412 at exactly 15 minutes hands off to reauthentication."""
+    caplog.set_level(logging.WARNING, logger="custom_components.firewalla_local.const")
+    with _frozen_rejection_clock() as clock:
+        entry = await _setup_rejection_entry(
+            hass, host="192.0.2.10", license_id="license-rej-a"
+        )
+        coordinator = entry.runtime_data.coordinator
+        with (
+            patch.object(
+                coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(side_effect=_mock_412_rejection()),
+            ),
+            patch.object(
+                coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await coordinator.async_refresh()
+            clock["now"] = _REJECTION_START + timedelta(minutes=15)
+            await coordinator.async_refresh()
+            await hass.async_block_till_done()
+
+    assert isinstance(coordinator.last_exception, ConfigEntryAuthFailed)
+    assert _reauth_sources(hass) == [SOURCE_REAUTH]
+    escalations = [
+        record.getMessage()
+        for record in caplog.records
+        if "starting reauthentication" in record.getMessage()
+    ]
+    assert len(escalations) == 1
+    _assert_rejection_log_clean(
+        escalations[0],
+        host="192.0.2.10",
+        entry_id=entry.entry_id,
+        license_id="license-rej-a",
+    )
+    assert _frame_warnings(caplog) == []
+
+
+async def test_coordinator_412_later_retries_keep_single_reauth_flow(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test repeated 412s past the threshold keep one reauth flow."""
+    caplog.set_level(logging.WARNING, logger="custom_components.firewalla_local.const")
+    with _frozen_rejection_clock() as clock:
+        entry = await _setup_rejection_entry(
+            hass, host="192.0.2.10", license_id="license-rej-a"
+        )
+        coordinator = entry.runtime_data.coordinator
+        with (
+            patch.object(
+                coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(side_effect=_mock_412_rejection()),
+            ),
+            patch.object(
+                coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await coordinator.async_refresh()
+            clock["now"] = _REJECTION_START + timedelta(minutes=15)
+            await coordinator.async_refresh()
+            await hass.async_block_till_done()
+            clock["now"] = _REJECTION_START + timedelta(minutes=30)
+            await coordinator.async_refresh()
+            await hass.async_block_till_done()
+
+    assert isinstance(coordinator.last_exception, ConfigEntryAuthFailed)
+    assert _reauth_sources(hass) == [SOURCE_REAUTH]
+    assert _frame_warnings(caplog) == []
+
+
+async def test_coordinator_412_recovery_clears_window(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test a valid refresh clears the window and starts a fresh one."""
+    from custom_components.firewalla_local.coordinator import (
+        cache_pending_pairing_init_payload,
+    )
+
+    caplog.set_level(logging.INFO, logger="custom_components.firewalla_local.const")
+    with _frozen_rejection_clock() as clock:
+        entry = await _setup_rejection_entry(
+            hass, host="192.0.2.10", license_id="license-rej-a"
+        )
+        hass.data.setdefault(DOMAIN, {})["sibling_probe"] = {"keep": True}
+        coordinator = entry.runtime_data.coordinator
+        with (
+            patch.object(
+                coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(side_effect=_mock_412_rejection()),
+            ),
+            patch.object(
+                coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await coordinator.async_refresh()
+        assert _rejection_since(hass, entry.entry_id) == _REJECTION_START
+
+        cache_pending_pairing_init_payload(
+            hass, "license-rej-a", _mock_runtime_payload()
+        )
+        with (
+            patch.object(
+                coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await coordinator.async_refresh()
+        assert coordinator.last_update_success
+        assert _rejection_since(hass, entry.entry_id) is None
+        assert "runtime_rejection_since" not in hass.data[DOMAIN]
+        assert hass.data[DOMAIN]["sibling_probe"] == {"keep": True}
+
+        clock["now"] = _REJECTION_START + timedelta(minutes=5)
+        with (
+            patch.object(
+                coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(side_effect=_mock_412_rejection()),
+            ),
+            patch.object(
+                coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await coordinator.async_refresh()
+
+    assert not coordinator.last_update_success
+    assert isinstance(coordinator.last_exception, UpdateFailed)
+    assert _rejection_since(hass, entry.entry_id) == _REJECTION_START + timedelta(
+        minutes=5
+    )
+    assert _reauth_sources(hass) == []
+    recoveries = [
+        record.getMessage()
+        for record in caplog.records
+        if "accepted the stored pairing credentials" in record.getMessage()
+    ]
+    assert len(recoveries) == 1
+    _assert_rejection_log_clean(
+        recoveries[0],
+        host="192.0.2.10",
+        entry_id=entry.entry_id,
+        license_id="license-rej-a",
+    )
+    initial = [
+        record.getMessage()
+        for record in caplog.records
+        if "reauthentication will be requested" in record.getMessage()
+    ]
+    assert len(initial) == 2
+    assert not any(
+        "starting reauthentication" in record.getMessage() for record in caplog.records
+    )
+    assert _frame_warnings(caplog) == []
+
+
+async def test_coordinator_412_setup_retry_escalates(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test a surviving setup-retry window escalates through real setup.
+
+    A fresh entry whose first refresh is rejected stays retryable with no
+    reauth flow (no false escalation on initial pairing); a real setup after
+    the threshold starts reauth through async_config_entry_first_refresh.
+    """
+    caplog.set_level(logging.WARNING, logger="custom_components.firewalla_local.const")
+    with _frozen_rejection_clock() as clock:
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            title="Firewalla (192.0.2.10)",
+            data=_rejection_entry_data("192.0.2.10", "license-rej-a"),
+        )
+        entry.add_to_hass(hass)
+        with (
+            patch(
+                "custom_components.firewalla_local.api.client.FirewallaApiClient.async_get_runtime_init_payload",
+                new=AsyncMock(side_effect=_mock_412_rejection()),
+            ),
+            patch(
+                "custom_components.firewalla_local.api.client.FirewallaApiClient.build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            assert not await hass.config_entries.async_setup(entry.entry_id)
+            await hass.async_block_till_done()
+
+        assert entry.state is ConfigEntryState.SETUP_RETRY
+        assert _reauth_sources(hass) == []
+        assert _rejection_since(hass, entry.entry_id) == _REJECTION_START
+
+        clock["now"] = _REJECTION_START + timedelta(minutes=16)
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        assert entry.state is ConfigEntryState.NOT_LOADED
+        with (
+            patch(
+                "custom_components.firewalla_local.api.client.FirewallaApiClient.async_get_runtime_init_payload",
+                new=AsyncMock(side_effect=_mock_412_rejection()),
+            ),
+            patch(
+                "custom_components.firewalla_local.api.client.FirewallaApiClient.build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            assert not await hass.config_entries.async_setup(entry.entry_id)
+            await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert _rejection_since(hass, entry.entry_id) == _REJECTION_START
+    assert _reauth_sources(hass) == [SOURCE_REAUTH]
+    assert _frame_warnings(caplog) == []
+
+
+async def test_coordinator_412_windows_stay_per_entry(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test rejection windows are isolated across config entries."""
+    caplog.set_level(logging.WARNING, logger="custom_components.firewalla_local.const")
+    with _frozen_rejection_clock() as clock:
+        first = await _setup_rejection_entry(
+            hass, host="192.0.2.10", license_id="license-rej-a"
+        )
+        second = await _setup_rejection_entry(
+            hass, host="192.0.2.11", license_id="license-rej-b"
+        )
+        first_coordinator = first.runtime_data.coordinator
+        second_coordinator = second.runtime_data.coordinator
+        with (
+            patch.object(
+                first_coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(side_effect=_mock_412_rejection()),
+            ),
+            patch.object(
+                first_coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+            patch.object(
+                second_coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(return_value=_mock_runtime_payload()),
+            ),
+            patch.object(
+                second_coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await first_coordinator.async_refresh()
+            await second_coordinator.async_refresh()
+            assert second_coordinator.last_update_success
+
+        assert _rejection_since(hass, first.entry_id) == _REJECTION_START
+        assert _rejection_since(hass, second.entry_id) is None
+
+        clock["now"] = _REJECTION_START + timedelta(minutes=16)
+        with (
+            patch.object(
+                first_coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(side_effect=_mock_412_rejection()),
+            ),
+            patch.object(
+                first_coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+            patch.object(
+                second_coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(return_value=_mock_runtime_payload()),
+            ),
+            patch.object(
+                second_coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await first_coordinator.async_refresh()
+            await hass.async_block_till_done()
+            await second_coordinator.async_refresh()
+
+    assert isinstance(first_coordinator.last_exception, ConfigEntryAuthFailed)
+    assert second_coordinator.last_update_success
+    assert _rejection_since(hass, second.entry_id) is None
+    flows = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+    assert len(flows) == 1
+    assert flows[0]["context"]["source"] == SOURCE_REAUTH
+    assert flows[0]["context"]["entry_id"] == first.entry_id
+    assert _frame_warnings(caplog) == []
+
+
+async def test_coordinator_412_transport_errors_keep_window(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test transport errors neither clear nor escalate a 412 window."""
+    caplog.set_level(logging.WARNING, logger="custom_components.firewalla_local.const")
+    with _frozen_rejection_clock() as clock:
+        entry = await _setup_rejection_entry(
+            hass, host="192.0.2.10", license_id="license-rej-a"
+        )
+        coordinator = entry.runtime_data.coordinator
+        with (
+            patch.object(
+                coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(side_effect=_mock_412_rejection()),
+            ),
+            patch.object(
+                coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await coordinator.async_refresh()
+        with (
+            patch.object(
+                coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(side_effect=FirewallaConnectionError("offline")),
+            ),
+            patch.object(
+                coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await coordinator.async_refresh()
+        assert isinstance(coordinator.last_exception, UpdateFailed)
+        assert _rejection_since(hass, entry.entry_id) == _REJECTION_START
+        clock["now"] = _REJECTION_START + timedelta(minutes=10)
+        with (
+            patch.object(
+                coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(side_effect=_mock_412_rejection()),
+            ),
+            patch.object(
+                coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await coordinator.async_refresh()
+
+    assert not coordinator.last_update_success
+    assert isinstance(coordinator.last_exception, UpdateFailed)
+    assert _rejection_since(hass, entry.entry_id) == _REJECTION_START
+    assert _reauth_sources(hass) == []
+    initial = [
+        record.getMessage()
+        for record in caplog.records
+        if "reauthentication will be requested" in record.getMessage()
+    ]
+    assert len(initial) == 1
+    assert _frame_warnings(caplog) == []
+
+
+async def test_coordinator_412_empty_inventory_keeps_window(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test an empty host inventory fails without clearing a 412 window."""
+    caplog.set_level(logging.WARNING, logger="custom_components.firewalla_local.const")
+    with _frozen_rejection_clock() as clock:
+        entry = await _setup_rejection_entry(
+            hass, host="192.0.2.10", license_id="license-rej-a"
+        )
+        coordinator = entry.runtime_data.coordinator
+        with (
+            patch.object(
+                coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(side_effect=_mock_412_rejection()),
+            ),
+            patch.object(
+                coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await coordinator.async_refresh()
+        assert _rejection_since(hass, entry.entry_id) == _REJECTION_START
+
+        empty = _mock_snapshot()
+        object.__setattr__(empty, "hosts", ())
+        with (
+            patch.object(
+                coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(return_value=_mock_runtime_payload()),
+            ),
+            patch.object(
+                coordinator.client,
+                "build_runtime_snapshot",
+                return_value=empty,
+            ),
+        ):
+            await coordinator.async_refresh()
+
+        assert not coordinator.last_update_success
+        assert coordinator.last_exception is not None
+        assert "empty host inventory" in str(coordinator.last_exception)
+        assert _rejection_since(hass, entry.entry_id) == _REJECTION_START
+
+        clock["now"] = _REJECTION_START + timedelta(minutes=16)
+        with (
+            patch.object(
+                coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(side_effect=_mock_412_rejection()),
+            ),
+            patch.object(
+                coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await coordinator.async_refresh()
+            await hass.async_block_till_done()
+
+    assert isinstance(coordinator.last_exception, ConfigEntryAuthFailed)
+    assert _reauth_sources(hass) == [SOURCE_REAUTH]
+    assert _frame_warnings(caplog) == []
+
+
+async def test_coordinator_401_reauth_without_window(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test credential rejection escalates to reauth without a 412 window."""
+    caplog.set_level(logging.WARNING, logger="custom_components.firewalla_local.const")
+    with _frozen_rejection_clock():
+        entry = await _setup_rejection_entry(
+            hass, host="192.0.2.10", license_id="license-rej-a"
+        )
+        coordinator = entry.runtime_data.coordinator
+        with (
+            patch.object(
+                coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(side_effect=FirewallaAuthError("unauthorized")),
+            ),
+            patch.object(
+                coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await coordinator.async_refresh()
+            await hass.async_block_till_done()
+
+    assert isinstance(coordinator.last_exception, ConfigEntryAuthFailed)
+    assert _rejection_since(hass, entry.entry_id) is None
+    assert "runtime_rejection_since" not in hass.data.get(DOMAIN, {})
+    assert _reauth_sources(hass) == [SOURCE_REAUTH]
+    assert _frame_warnings(caplog) == []
+
+
+async def test_coordinator_ordinary_outage_never_rejects(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test connection failures stay retryable and never open a 412 window."""
+    caplog.set_level(logging.WARNING, logger="custom_components.firewalla_local.const")
+    with _frozen_rejection_clock() as clock:
+        entry = await _setup_rejection_entry(
+            hass, host="192.0.2.10", license_id="license-rej-a"
+        )
+        coordinator = entry.runtime_data.coordinator
+        for offset in (0, 16, 31):
+            clock["now"] = _REJECTION_START + timedelta(minutes=offset)
+            with (
+                patch.object(
+                    coordinator.client,
+                    "async_get_runtime_init_payload",
+                    AsyncMock(side_effect=FirewallaConnectionError("offline")),
+                ),
+                patch.object(
+                    coordinator.client,
+                    "build_runtime_snapshot",
+                    return_value=_mock_snapshot(),
+                ),
+            ):
+                await coordinator.async_refresh()
+            assert isinstance(coordinator.last_exception, UpdateFailed)
+
+    assert _rejection_since(hass, entry.entry_id) is None
+    assert "runtime_rejection_since" not in hass.data.get(DOMAIN, {})
+    assert _reauth_sources(hass) == []
+    assert not any(
+        "reauthentication" in record.getMessage() for record in caplog.records
+    )
+    assert _frame_warnings(caplog) == []
+
+
+async def test_coordinator_412_logs_stay_synthetic_safe(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test 412 diagnostics carry no response body, host, key, or identifier."""
+    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.DEBUG, logger="custom_components.firewalla_local.const")
+    host = "192.0.2.10"
+    license_id = "license-rej-a"
+    canary_response = '{"synthetic_canary":"synthetic_rejection_body"}'
+    canary_key = "synthetic-rejection-key-0123456789abcdef"
+    with _frozen_rejection_clock() as clock:
+        entry = await _setup_rejection_entry(
+            hass,
+            host=host,
+            license_id=license_id,
+            title="Firewalla (rejection-fixture)",
+            symmetric_key=canary_key,
+        )
+        caplog.clear()
+        coordinator = entry.runtime_data.coordinator
+        with (
+            patch.object(
+                coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(
+                    side_effect=_client_412_rejection(
+                        coordinator.client, canary_response
+                    )
+                ),
+            ),
+            patch.object(
+                coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await coordinator.async_refresh()
+            pre_threshold_exception = coordinator.last_exception
+            assert isinstance(pre_threshold_exception, UpdateFailed)
+            assert _rejection_since(hass, entry.entry_id) == _REJECTION_START
+
+        clock["now"] = _REJECTION_START + timedelta(minutes=20)
+        with (
+            patch.object(
+                coordinator.client,
+                "async_get_runtime_init_payload",
+                AsyncMock(
+                    side_effect=_client_412_rejection(
+                        coordinator.client, canary_response
+                    )
+                ),
+            ),
+            patch.object(
+                coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await coordinator.async_refresh()
+            await hass.async_block_till_done()
+            post_threshold_exception = coordinator.last_exception
+            assert isinstance(post_threshold_exception, ConfigEntryAuthFailed)
+            assert _rejection_since(hass, entry.entry_id) == _REJECTION_START
+
+        from custom_components.firewalla_local.coordinator import (
+            cache_pending_pairing_init_payload,
+        )
+
+        cache_pending_pairing_init_payload(hass, license_id, _mock_runtime_payload())
+        with (
+            patch.object(
+                coordinator.client,
+                "build_runtime_snapshot",
+                return_value=_mock_snapshot(),
+            ),
+        ):
+            await coordinator.async_refresh()
+            assert coordinator.last_update_success
+
+    formatter = logging.Formatter()
+    scoped_messages = [
+        formatter.format(record)
+        for record in caplog.records
+        if record.name == "custom_components.firewalla_local.const"
+        or record.name.startswith("homeassistant.")
+    ]
+    assert scoped_messages
+    for message in scoped_messages:
+        assert canary_response not in message
+        assert host not in message
+        assert entry.entry_id not in message
+        assert license_id not in message
+        assert canary_key not in message
+        assert "symmetric-key" not in message
+    for message in (
+        *(
+            formatter.format(record)
+            for record in caplog.records
+            if record.name == "custom_components.firewalla_local.const"
+            and record.getMessage().startswith("Firewalla local runtime ")
+        ),
+        str(pre_threshold_exception),
+        str(post_threshold_exception),
+    ):
+        _assert_rejection_log_clean(
+            message,
+            host=host,
+            entry_id=entry.entry_id,
+            license_id=license_id,
+            response_text=canary_response,
+            symmetric_key=canary_key,
+        )
+    assert _frame_warnings(caplog) == []

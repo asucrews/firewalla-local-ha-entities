@@ -1903,10 +1903,17 @@ async def test_ssid_sensors_disabled_by_default_summed_and_reconciled(
         f"{entry.entry_id}_ssid_ssid-uuid-1_tx_bytes_sensor",
         config_entry=entry,
     )
+    reseeded_old_rx = registry.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{entry.entry_id}_ssid_ssid-uuid-1_rx_bytes_sensor",
+        config_entry=entry,
+    )
     await entry.runtime_data.integration_manager.async_reconcile_ssid_entities(
         ("ssid-uuid-1",)
     )
     assert registry.async_get(reseeded_old_tx.entity_id) is None
+    assert registry.async_get(reseeded_old_rx.entity_id) is None
     assert registry.async_get(clients_entry.entity_id) is not None
     assert registry.async_get(tx_2g.entity_id) is not None
     assert registry.async_get(rx_6g.entity_id) is not None

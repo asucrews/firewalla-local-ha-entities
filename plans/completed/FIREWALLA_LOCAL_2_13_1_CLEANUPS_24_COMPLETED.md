@@ -79,6 +79,12 @@ Branch `fix/2-13-1-cleanups` from main 99be2ef (worktree /tmp/fw-2131). One comm
   the next delta is still measured from the latest counters.
 - The coordinator test for the warning must use `caplog` at DEBUG level to see the new line.
 
+## Completion note
+
+- Archived during 2.13.2 preparation after 2.13.1 code-review completion. The review history below is preserved unchanged.
+- The recorded release marker is tag `2.13.1` on merge PR #30. That identifies the released source state; it is not evidence for V4.
+- V4's planned after-install check (252 unchanged entities and switch CPU behavior over an hour) has no recorded result in this plan, so it remains unverified here.
+
 ## Review log
 
 - 2026-12-25: planned (Opus). User: work through #24 and leave no follow-ups behind.

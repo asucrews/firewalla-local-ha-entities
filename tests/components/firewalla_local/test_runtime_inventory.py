@@ -783,3 +783,55 @@ def test_build_runtime_inventory_report_promotes_disturb_method() -> None:
         "'increaseLatency': 300}" in markdown
     )
     assert "  - duration: 36000" in markdown
+
+
+def test_runtime_inventory_names_host_scoped_internet_block_rule() -> None:
+    """A host-scoped Internet Block rule is named by host with no review gap."""
+    payload = {
+        "hosts": [{"mac": "02:00:00:00:00:AA", "name": "test-host-a"}],
+        "policyRules": [
+            {
+                "pid": "911",
+                "action": "block",
+                "target": "TAG",
+                "type": "mac",
+                "scope": ["02:00:00:00:00:AA"],
+                "dnsmasq_only": True,
+            }
+        ],
+    }
+    rules = (
+        FirewallaPolicyRule(
+            rule_id="911",
+            action="block",
+            target="TAG",
+            target_type="mac",
+            direction="bidirection",
+            enabled=True,
+            purpose=None,
+            scope=("02:00:00:00:00:AA",),
+            target_name="test-host-a [02:00:00:00:00:AA]",
+            dnsmasq_only=True,
+        ),
+    )
+
+    report = build_runtime_inventory_report(
+        payload,
+        rules,
+        hosts=(),
+        online_window_seconds=300,
+    )
+
+    record = report["rules"][0]
+    assert record["name"] == "block internet for test-host-a [02:00:00:00:00:AA]"
+    assert record["label"] == (
+        "block internet for test-host-a [02:00:00:00:00:AA] (enabled)"
+    )
+    assert record["scope"] == ["02:00:00:00:00:AA"]
+    assert record["applies_to"] == []
+    assert record["matching"] == {
+        "kind": "internet_scope",
+        "references_target_list": False,
+        "has_readable_target_name": True,
+    }
+    assert record["review_reasons"] == []

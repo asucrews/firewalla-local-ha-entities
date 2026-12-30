@@ -518,3 +518,21 @@ async def test_flow_report_tool_can_reach_the_records_it_needs_to_diagnose(
     description = tool.description.lower()
     assert "rule" in description
     assert "diagnos" in description
+
+
+async def test_get_hosts_description_documents_policy_fields_and_peer_nulls(
+    hass: HomeAssistant,
+) -> None:
+    """The get_hosts description names the policy fields and peer nulls."""
+    await _setup_hass(hass)
+    api_instance = await llm.async_get_api(hass, _api_id(hass), _llm_context())
+
+    tool = next(tool for tool in api_instance.tools if tool.name == GET_HOSTS_TOOL)
+    for fragment in (
+        "`monitoring`",
+        "`emergency_access`",
+        "`emergency_access_until`",
+        "`emergency_access_until_timestamp`",
+        "standalone VPN peer",
+    ):
+        assert fragment in tool.description

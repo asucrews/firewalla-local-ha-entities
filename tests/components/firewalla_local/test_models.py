@@ -10,6 +10,7 @@ from custom_components.firewalla_local.models import (
     FirewallaNetworkSegmentView,
     FirewallaPolicyRule,
     FirewallaRuleTemplate,
+    format_policy_rule_label,
     format_policy_rule_name,
     supports_rule_switch,
 )
@@ -172,6 +173,30 @@ def test_format_policy_rule_name_for_global_internet_rule() -> None:
     )
 
     assert format_policy_rule_name(rule) == "block internet"
+
+
+def test_format_policy_rule_name_for_host_scoped_internet_rule() -> None:
+    """A host-scoped Internet Block rule names its host and MAC."""
+    rule = FirewallaPolicyRule(
+        rule_id="911",
+        action="block",
+        target="TAG",
+        target_type="mac",
+        direction="bidirection",
+        enabled=True,
+        purpose=None,
+        scope=("02:00:00:00:00:AA",),
+        target_name="test-host-a [02:00:00:00:00:AA]",
+    )
+
+    assert (
+        format_policy_rule_name(rule)
+        == "block internet for test-host-a [02:00:00:00:00:AA]"
+    )
+    assert (
+        format_policy_rule_label(rule)
+        == "block internet for test-host-a [02:00:00:00:00:AA] (enabled)"
+    )
 
 
 def test_format_policy_rule_name_uses_prettified_category_name() -> None:

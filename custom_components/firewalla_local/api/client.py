@@ -61,6 +61,11 @@ from ..models import (
     FirewallaUserRuntime,
 )
 from ..utils.flow import build_flow_record
+from ..utils.host_policy import (
+    resolve_host_policy_emergency_access,
+    resolve_host_policy_monitoring,
+)
+from ..utils.mac import normalize_mac_address
 from ..utils.network import build_network_inventory
 from ..utils.values import (
     normalized_bool,
@@ -266,9 +271,6 @@ _RAW_HOST_FEEDBACK_KEY: Final = "feedback"
 _RAW_HOST_TYPE_KEY: Final = "type"
 _RAW_HOST_CUSTOMIZE_DOMAIN_NAME_KEY: Final = "customizeDomainName"
 _RAW_HOST_VPN_CLIENT_KEY: Final = "vpnClient"
-_RAW_HOST_MONITOR_KEY: Final = "monitor"
-_RAW_HOST_ACL_KEY: Final = "acl"
-_RAW_HOST_ACL_TIMER_KEY: Final = "aclTimer"
 _RAW_HOST_STATE_KEY: Final = "state"
 _RAW_HOST_PROFILE_ID_KEY: Final = "profileId"
 _RAW_USER_AFFILIATED_TAG_KEY: Final = "affiliatedTag"
@@ -596,8 +598,8 @@ class FirewallaApiClient:
 
         if response_status == 412:
             raise FirewallaLocalRuntimeNotReadyError(
-                "Firewalla local runtime has not accepted the new pairing yet: "
-                f"HTTP {response_status}: {response_text}"
+                "Firewalla local runtime did not accept the pairing credentials "
+                f"(HTTP {response_status})"
             )
 
         if response_status != 200:
@@ -2277,43 +2279,14 @@ class FirewallaApiClient:
         return ", ".join(dict.fromkeys(resolved_types))
 
     def _resolve_host_monitoring(self, raw_host: dict[str, object]) -> bool | None:
-        """Resolve the app's per-host Monitoring toggle from the host policy.
-
-        The box writes `policy.monitor` only once monitoring has been changed, and
-        it treats an absent key as monitored, so a missing key or a missing policy
-        resolves to True. A value present but unreadable resolves to None rather
-        than to the default, because it is not an absent key.
-        """
-        raw_policy = raw_host.get(_RAW_HOST_POLICY_KEY)
-        if not isinstance(raw_policy, dict) or _RAW_HOST_MONITOR_KEY not in raw_policy:
-            return True
-        return self._coerce_boolish(raw_policy[_RAW_HOST_MONITOR_KEY])
+        """Resolve the app's per-host Monitoring toggle from the host policy."""
+        return resolve_host_policy_monitoring(raw_host.get(_RAW_HOST_POLICY_KEY))
 
     def _resolve_host_emergency_access(
         self, raw_host: dict[str, object]
     ) -> tuple[bool | None, int | None]:
-        """Resolve the app's per-host Emergency Access from the host policy.
-
-        Emergency Access is `policy.acl: false`; the box enforces rules on a host
-        unless `acl` is false, so a missing key or policy means it is off. A timed
-        one also carries `aclTimer: {state: true, time: <epoch s>}`, the moment the
-        box turns `acl` back on by itself.
-        """
-        raw_policy = raw_host.get(_RAW_HOST_POLICY_KEY)
-        if not isinstance(raw_policy, dict) or _RAW_HOST_ACL_KEY not in raw_policy:
-            return False, None
-        acl = self._coerce_boolish(raw_policy[_RAW_HOST_ACL_KEY])
-        if acl is None:
-            return None, None
-        if acl:
-            return False, None
-        timer = raw_policy.get(_RAW_HOST_ACL_TIMER_KEY)
-        until: int | None = None
-        if isinstance(timer, dict) and self._coerce_boolish(timer.get("state")):
-            raw_time = timer.get("time")
-            if isinstance(raw_time, (int, float)) and not isinstance(raw_time, bool):
-                until = int(raw_time) if raw_time > 0 else None
-        return True, until
+        """Resolve the app's per-host Emergency Access from the host policy."""
+        return resolve_host_policy_emergency_access(raw_host.get(_RAW_HOST_POLICY_KEY))
 
     def _normalize_host_vpn_client(
         self, raw_host: dict[str, object]
@@ -2854,7 +2827,15 @@ class FirewallaApiClient:
                     if resolved_tags:
                         return ", ".join(resolved_tags)
 
-            return hosts.get(target)
+                # A host-scoped Internet Block carries the TAG sentinel with
+                # the host MACs in `scope` and no `tag`, so the host lookup is
+                # the remaining way to name it.
+                if scope_name := self._resolve_host_scope_name(raw_rule, hosts=hosts):
+                    return scope_name
+                return None
+
+            mac_key = normalize_mac_address(target) or target
+            return hosts.get(mac_key)
 
         if target_type == _RULE_TARGET_TYPE_NETWORK:
             return networks.get(target)
@@ -2877,6 +2858,41 @@ class FirewallaApiClient:
                 return target.replace("_", " ")
 
         return None
+
+    def _resolve_host_scope_name(
+        self,
+        raw_rule: dict[str, object],
+        *,
+        hosts: dict[str, str],
+    ) -> str | None:
+        """Build a readable label for a rule scoped by host MACs in `scope`.
+
+        The box expresses a per-host Internet Block as the `TAG` sentinel target
+        with the host MACs in `scope` and no `tag` list. Each MAC resolves to
+        `host_name [MAC]` so the host name and stable identity both appear;
+        an unknown host, or one whose name is its own MAC, renders as the MAC
+        alone rather than dropping the label back to a bare action.
+        """
+        raw_scope = raw_rule.get(_RAW_RULE_SCOPE_KEY)
+        if not isinstance(raw_scope, list):
+            return None
+
+        labels: list[str] = []
+        for raw_mac in raw_scope:
+            if not isinstance(raw_mac, str):
+                continue
+            mac_key = normalize_mac_address(raw_mac)
+            if mac_key is None:
+                continue
+            host_name = hosts.get(mac_key)
+            display = (
+                f"{host_name} [{mac_key}]"
+                if host_name is not None and host_name.casefold() != mac_key.casefold()
+                else mac_key
+            )
+            labels.append(display)
+
+        return ", ".join(dict.fromkeys(labels)) or None
 
     def _coerce_float(self, value: object) -> float | None:
         """Coerce a Firewalla numeric-like value to float.
@@ -3220,7 +3236,10 @@ class FirewallaApiClient:
             appliance_runtime=self._extract_appliance_runtime(data),
             policy_rules=self._normalize_policy_rules(
                 data,
-                host_lookup={host.mac: host.host_name for host in hosts},
+                host_lookup={
+                    normalize_mac_address(host.mac) or host.mac: host.host_name
+                    for host in hosts
+                },
             ),
             exception_rule_count=self._count_exception_rules(data),
             hosts=hosts,

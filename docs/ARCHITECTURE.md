@@ -69,7 +69,7 @@ Use terms consistently across code, documentation, diagnostics, and review.
 | Rule template | The persisted matching contract used to find the intended live rule even if the live rule ID changes |
 | Runtime snapshot | The coordinator-owned normalized in-memory view of the current Firewalla state |
 | Registry | The manager-owned indexed runtime structure derived from the raw Firewalla payload |
-| Scope metadata | Networks, devices, tags, targets, and related applicability data that describe a rule but are not standalone entities |
+| Scope metadata | Networks, hosts, tags, targets, and related applicability data that describe a rule but are not standalone entities |
 | Entity | A Home Assistant platform object only |
 | Device tracker | A Home Assistant `device_tracker` entity surface for one selected MAC-backed LAN host; never shorthand for the Firewalla box device or generic host inventory |
 | Unique ID | The stable Home Assistant registry identifier supplied by the integration |
@@ -495,6 +495,15 @@ Rules:
 - tracked-client device lifecycle must be manager-owned and explicit: create on
 	selection, preserve while selected but temporarily missing, and remove device
 	registry linkage when the client is no longer managed by the config entry
+- selected (picked) trackers must declare the manager-built device info so the
+	Core links them to the manager-owned tracked-client device, omitting the
+	MAC connection whenever another device of the same config entry already
+	owns it so the declaration never collides with or deletes that device;
+	automatic trackers with a pre-existing device link must re-declare that
+	device's keys (identifiers preferred, otherwise connections) without a
+	name so the Core preserves the link, while standalone automatic trackers
+	must declare an empty device info so the Core builds no device for them
+	and never merges, reassigns, or duplicates the household device identities
 
 Implementation guidance:
 

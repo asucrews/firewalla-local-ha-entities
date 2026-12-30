@@ -1277,6 +1277,7 @@ In practice:
 - user-managed persistent rules from the supported rule families (allow, block, disturb, QoS, and **route**) may appear in the options flow
 - Firewalla-managed or automatically generated rules are excluded
 - temporary or auto-expiring rule shapes are excluded from switch selection
+- a host-scoped Internet Block rule is listed as `block internet for <host> [<MAC>]` so you can pick the right host without matching bare rule numbers
 - if a previously selected rule later disappears, Home Assistant can still show
   enough context for you to remove the stale selection cleanly
 
@@ -1350,10 +1351,13 @@ Temporary rules:
   paused rule
 - are not treated as switch candidates by this integration
 
-The Firewalla app remains the normal place to create rules. Rules created by
-alarm block/unblock actions are ordinary policy rules, not a separate alarm
-control surface. Use the rule switches and services below to manage the
-resulting rules from Home Assistant.
+The Firewalla app remains the normal place to create rules. When you create a rule
+you intend to control from Home Assistant, choose **always block** (not one of
+the timed block options) and then pause it from the switch or rule service. The
+timed block options create temporary rules that expire and lose their rule id.
+Rules created by alarm block/unblock actions are ordinary policy rules, not a
+separate alarm control surface. Use the rule switches and services below to
+manage the resulting rules from Home Assistant.
 
 ## Services
 
@@ -1460,7 +1464,9 @@ records: identity, IP, device type, kind, group membership, and connectivity.
   peer reports `null`
 - `emergency_access` is `true` while the host's Emergency Access is on (none of
   its rules apply), and `emergency_access_until` is when the box turns it off by
-  itself, or `null` when it has no time limit
+  itself, or `null` when it has no time limit.
+  `emergency_access_until_timestamp` is the same instant in epoch seconds.
+  `monitoring` and `emergency_access` are `null` for a standalone VPN peer
 
 Non-admin. For the full runtime inventory (admin-gated, much larger) use
 `get_runtime_inventory`.
@@ -1824,7 +1830,9 @@ applies none of the host's rules; monitoring carries on.
 - set `enabled` to `true` or `false`
 - `minutes` (1 to 1440, optional, with `enabled: true`): the box turns Emergency
   Access off by itself when the time is up, even after a reboot. Leave it out for
-  no time limit. Turning it off clears any timer
+  no time limit. Turning it off clears any timer. The end time is calculated from
+  Home Assistant's clock, so a clock difference between Home Assistant and the box
+  can shift when the box ends it
 - `refresh` defaults to `false`; pass `true` to poll the box first
 
 #### Set host monitoring
@@ -2141,6 +2149,10 @@ permanently remove a rule from Home Assistant.
 
 - if credentials stop working, Home Assistant can trigger reauthentication with
   a fresh QR payload
+- if the box keeps rejecting the stored pairing credentials, the integration
+  keeps retrying for 15 minutes so a brief rejection can recover on its own;
+  if the rejection lasts 15 minutes or longer, Home Assistant starts the
+  reauthentication flow so a fresh QR payload can be entered
 - if the local host changes, use the integration reconfigure flow instead of
   deleting and re-adding the host
 

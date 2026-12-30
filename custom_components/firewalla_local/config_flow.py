@@ -7,6 +7,7 @@ import ipaddress
 import socket
 import time
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Final, NotRequired, Self, TypedDict, cast
 
 import voluptuous as vol
@@ -1080,11 +1081,21 @@ class FirewallaOptionsFlow(OptionsFlow):
                 for rule_id in typed_user_input.get(CONF_SELECTED_RULE_IDS, [])
                 if rule_id in rule_templates
             )
+            stored_templates = self._get_stored_rule_templates()
             self._update_entry_options(
                 self._build_options_payload(
                     selected_rule_ids=selected_rule_ids,
                     selected_rule_templates=tuple(
-                        rule_templates[rule_id] for rule_id in selected_rule_ids
+                        (
+                            replace(
+                                rule_templates[rule_id],
+                                name=stored_template.name,
+                            )
+                            if (stored_template := stored_templates.get(rule_id))
+                            is not None
+                            else rule_templates[rule_id]
+                        )
+                        for rule_id in selected_rule_ids
                     ),
                 )
             )

@@ -36,7 +36,7 @@ TEST_SYMMETRIC_KEY = "0123456789abcdef0123456789abcdef"
 
 @pytest.mark.asyncio
 async def test_local_runtime_412_raises_not_ready_error() -> None:
-    """Test HTTP 412 is treated as a temporary local pairing activation delay."""
+    """Test HTTP 412 raises the local pairing rejection error."""
     async with ClientSession() as session:
         client = FirewallaApiClient(
             session=session,
@@ -48,18 +48,23 @@ async def test_local_runtime_412_raises_not_ready_error() -> None:
             device_name="Home Assistant",
         )
 
+        canary_response = '{"synthetic_canary":"synthetic_rejection_body"}'
         with (
             patch.object(
                 client,
                 "_async_post_local_payload",
-                AsyncMock(return_value=(412, '{"error":{}}')),
+                AsyncMock(return_value=(412, canary_response)),
             ),
             pytest.raises(
                 FirewallaLocalRuntimeNotReadyError,
-                match="has not accepted the new pairing yet",
-            ),
+                match="did not accept the pairing credentials",
+            ) as excinfo,
         ):
             await client.async_get_runtime_init_payload()
+
+        error_text = str(excinfo.value)
+        assert "(HTTP 412)" in error_text
+        assert canary_response not in error_text
 
 
 @pytest.mark.asyncio
@@ -3240,3 +3245,283 @@ async def test_a_malformed_flow_page_raises_rather_than_returning_nothing(
                 target="31",
                 count=300,
             )
+
+
+@pytest.mark.asyncio
+async def test_get_runtime_snapshot_normalizes_boolish_policy_encodings() -> None:
+    """The snapshot decode matches the shared resolvers for boolish encodings.
+
+    The box writes Monitoring and ACL as bools, ints, or strings depending on
+    the field, so the snapshot must read every encoding the shared helpers
+    accept — not just the native bools.
+    """
+    async with ClientSession() as session:
+        client = FirewallaApiClient(
+            session=session,
+            host="192.168.200.1",
+            gid="gid-123",
+            eid="eid-123",
+            aid="aid-123",
+            symmetric_key=TEST_SYMMETRIC_KEY,
+            device_name="Home Assistant",
+        )
+        with patch.object(
+            client,
+            "_async_send_local_message",
+            AsyncMock(
+                return_value={
+                    "groupName": "Firewalla",
+                    "model": "gold",
+                    "cpuid": "serial-123",
+                    "longVersion": "1.0.0",
+                    "hosts": [
+                        {
+                            "mac": "AA:BB:CC:DD:EE:01",
+                            "policy": {
+                                "monitor": "false",
+                                "acl": "false",
+                                "aclTimer": {
+                                    "state": "true",
+                                    "time": 1796188308.9,
+                                },
+                            },
+                        },
+                        {
+                            "mac": "AA:BB:CC:DD:EE:02",
+                            "policy": {"monitor": 0, "acl": 0},
+                        },
+                        {
+                            "mac": "AA:BB:CC:DD:EE:03",
+                            "policy": {"monitor": "maybe", "acl": "maybe"},
+                        },
+                    ],
+                    "policyRules": [],
+                }
+            ),
+        ):
+            snapshot = await client.async_get_runtime_snapshot()
+
+    by_mac = {host.mac: host for host in snapshot.hosts}
+    assert by_mac["AA:BB:CC:DD:EE:01"].monitoring is False
+    assert (
+        by_mac["AA:BB:CC:DD:EE:01"].emergency_access,
+        by_mac["AA:BB:CC:DD:EE:01"].emergency_access_until,
+    ) == (True, 1796188308)
+    assert by_mac["AA:BB:CC:DD:EE:02"].monitoring is False
+    assert (
+        by_mac["AA:BB:CC:DD:EE:02"].emergency_access,
+        by_mac["AA:BB:CC:DD:EE:02"].emergency_access_until,
+    ) == (True, None)
+    assert by_mac["AA:BB:CC:DD:EE:03"].monitoring is None
+    assert (
+        by_mac["AA:BB:CC:DD:EE:03"].emergency_access,
+        by_mac["AA:BB:CC:DD:EE:03"].emergency_access_until,
+    ) == (None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_hosts", "raw_scope", "expected_target_name"),
+    [
+        pytest.param(
+            [{"mac": "02:00:00:00:00:AA", "name": "test-host-a"}],
+            ["02:00:00:00:00:AA"],
+            "test-host-a [02:00:00:00:00:AA]",
+            id="known_host_shows_name_and_mac",
+        ),
+        pytest.param(
+            [],
+            ["02:00:00:00:00:AA"],
+            "02:00:00:00:00:AA",
+            id="unknown_host_falls_back_to_mac",
+        ),
+        pytest.param(
+            [{"mac": "02:00:00:00:00:AA", "name": "02:00:00:00:00:aa"}],
+            ["02:00:00:00:00:AA"],
+            "02:00:00:00:00:AA",
+            id="host_name_equal_to_mac_renders_mac_only",
+        ),
+        pytest.param(
+            [
+                {"mac": "02:00:00:00:00:AA", "name": "test-host-a"},
+                {"mac": "02:00:00:00:00:AB", "name": "Test Host B"},
+            ],
+            ["02:00:00:00:00:aa", "02:00:00:00:00:AB"],
+            "test-host-a [02:00:00:00:00:AA], Test Host B [02:00:00:00:00:AB]",
+            id="multiple_hosts_and_lowercase_scope",
+        ),
+    ],
+)
+async def test_host_scoped_internet_block_rule_names_its_host(
+    raw_hosts: list[dict[str, str]],
+    raw_scope: list[str],
+    expected_target_name: str,
+) -> None:
+    """A TAG rule whose host scope lives in `scope` resolves a readable name."""
+    async with ClientSession() as session:
+        client = FirewallaApiClient(
+            session=session,
+            host="192.168.200.1",
+            gid="gid-123",
+            eid="eid-123",
+            aid="aid-123",
+            symmetric_key=TEST_SYMMETRIC_KEY,
+            device_name="Home Assistant",
+        )
+        snapshot = client.build_runtime_snapshot(
+            {
+                "hosts": raw_hosts,
+                "policyRules": [
+                    {
+                        "pid": "911",
+                        "action": "block",
+                        "target": "TAG",
+                        "type": "mac",
+                        "scope": raw_scope,
+                        "dnsmasq_only": True,
+                        "disabled": "0",
+                    }
+                ],
+            }
+        )
+
+    rule = snapshot.policy_rules[0]
+    assert rule.target_name == expected_target_name
+
+
+@pytest.mark.asyncio
+async def test_host_scoped_internet_block_keeps_host_scope_out_of_applies_to() -> None:
+    """Host scope stays in `scope` rather than `applies_to`."""
+    async with ClientSession() as session:
+        client = FirewallaApiClient(
+            session=session,
+            host="192.168.200.1",
+            gid="gid-123",
+            eid="eid-123",
+            aid="aid-123",
+            symmetric_key=TEST_SYMMETRIC_KEY,
+            device_name="Home Assistant",
+        )
+        snapshot = client.build_runtime_snapshot(
+            {
+                "hosts": [{"mac": "02:00:00:00:00:AA", "name": "test-host-a"}],
+                "policyRules": [
+                    {
+                        "pid": "911",
+                        "action": "block",
+                        "target": "TAG",
+                        "type": "mac",
+                        "scope": ["02:00:00:00:00:AA"],
+                        "dnsmasq_only": True,
+                        "disabled": "0",
+                    }
+                ],
+            }
+        )
+
+    rule = snapshot.policy_rules[0]
+    assert rule.is_tag_scoped is True
+    assert rule.scope == ("02:00:00:00:00:AA",)
+    assert rule.tag_refs == ()
+    assert rule.applies_to == ()
+    assert rule.applies_to_kind == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_rule_extra", "expected_target_name"),
+    [
+        pytest.param(
+            {"target_name": "Custom Label"},
+            "Custom Label",
+            id="explicit_name_wins",
+        ),
+        pytest.param(
+            {"tag": ["tag:10"], "target_name": None},
+            "Test Group",
+            id="resolved_tag_takes_precedence_over_scope",
+        ),
+        pytest.param(
+            {"scope": [], "target_name": None},
+            None,
+            id="empty_scope_has_no_name",
+        ),
+        pytest.param(
+            {"scope": [42, ""], "target_name": None},
+            None,
+            id="unusable_scope_has_no_name",
+        ),
+    ],
+)
+async def test_host_scoped_rule_name_precedence_and_scope_gaps(
+    raw_rule_extra: dict[str, object], expected_target_name: str | None
+) -> None:
+    """Explicit names win, tags beat scope, and gaps stay nameless.
+
+    An explicit `target_name` from the box is never rewritten. A tag the box
+    can resolve keeps precedence over host scope. A scope with no usable MAC
+    resolves to no name rather than a bare action.
+    """
+    raw_rule: dict[str, object] = {
+        "pid": "911",
+        "action": "block",
+        "target": "TAG",
+        "type": "mac",
+        "scope": ["02:00:00:00:00:aa"],
+        "dnsmasq_only": True,
+        "disabled": "0",
+    }
+    raw_rule.update(
+        {key: value for key, value in raw_rule_extra.items() if value is not None}
+    )
+    async with ClientSession() as session:
+        client = FirewallaApiClient(
+            session=session,
+            host="192.168.200.1",
+            gid="gid-123",
+            eid="eid-123",
+            aid="aid-123",
+            symmetric_key=TEST_SYMMETRIC_KEY,
+            device_name="Home Assistant",
+        )
+        snapshot = client.build_runtime_snapshot(
+            {
+                "hosts": [{"mac": "02:00:00:00:00:AA", "name": "test-host-a"}],
+                "tags": {"10": {"name": "Test Group"}},
+                "policyRules": [raw_rule],
+            }
+        )
+
+    assert snapshot.policy_rules[0].target_name == expected_target_name
+
+
+@pytest.mark.asyncio
+async def test_direct_mac_target_resolves_case_insensitively() -> None:
+    """A direct MAC target matches the host lookup regardless of letter case."""
+    async with ClientSession() as session:
+        client = FirewallaApiClient(
+            session=session,
+            host="192.168.200.1",
+            gid="gid-123",
+            eid="eid-123",
+            aid="aid-123",
+            symmetric_key=TEST_SYMMETRIC_KEY,
+            device_name="Home Assistant",
+        )
+        snapshot = client.build_runtime_snapshot(
+            {
+                "hosts": [{"mac": "02:00:00:00:00:AB", "name": "Test Host B"}],
+                "policyRules": [
+                    {
+                        "pid": "912",
+                        "action": "block",
+                        "target": "02:00:00:00:00:ab",
+                        "type": "mac",
+                        "dnsmasq_only": True,
+                        "disabled": "0",
+                    }
+                ],
+            }
+        )
+
+    assert snapshot.policy_rules[0].target_name == "Test Host B"

@@ -500,7 +500,7 @@ def test_malformed_and_bool_values_return_none_without_raising() -> None:
                         "ssid": "TestNet",
                         "band": "2g",
                         "channel": True,
-                        "width": "80",
+                        "width": "bad",
                         "txPower": False,
                         "txBytes": True,
                         "rxBytes": -5,
@@ -910,6 +910,39 @@ def test_ssid_band_traffic_ignores_nameless_interfaces_and_isolates_band_drop() 
     assert manager.get_ssid_band_rx_bytes("TestNet", "2g") == 670
     assert manager.get_ssid_band_tx_bytes("TestNet", "5g") == 4000
     assert manager.get_ssid_band_rx_bytes("TestNet", "5g") == 8000
+
+
+def test_ssid_band_explicit_zero_bytes_read_as_zero_not_unavailable() -> None:
+    """An interface reporting 0 bytes is a measured zero; a missing band is absent."""
+    manager = _make_manager()
+    payload: dict[str, object] = {
+        "networkConfig": {
+            "apc": {
+                "assets": {
+                    "ap-1": {"model": "fwap-D", "sysConfig": {"name": "AP 1"}},
+                }
+            }
+        },
+        "assets": {
+            "ap-1": {
+                "aps": {
+                    "ath0": {
+                        "ssid": "TestNet",
+                        "band": "2g",
+                        "txBytes": 0,
+                        "rxBytes": 0,
+                    },
+                }
+            }
+        },
+    }
+
+    manager.handle_refresh(payload)
+    assert manager.has_ssid_band_interface("TestNet", "2g") is True
+    assert manager.get_ssid_band_tx_bytes("TestNet", "2g") == 0
+    assert manager.get_ssid_band_rx_bytes("TestNet", "2g") == 0
+    assert manager.get_ssid_band_tx_bytes("TestNet", "5g") is None
+    assert manager.get_ssid_band_rx_bytes("TestNet", "5g") is None
 
 
 def test_client_counts_return_none_without_stainfo_even_when_ap_is_live() -> None:
@@ -1426,3 +1459,106 @@ def test_wired_topology_attachments_and_switch_uplinks() -> None:
     manager.handle_refresh(missing)
     assert manager.get_wired_attachment("02:00:00:00:AA:01") is None
     assert manager.get_switch_uplink("02-00-00-00-02-01") is None
+
+
+def test_coerced_wireless_fields_accept_numeric_strings_and_finite_floats() -> None:
+    """Shared AP and station fields read numeric strings and truncated floats."""
+    manager = _make_manager()
+    payload: dict[str, object] = {
+        "networkConfig": {
+            "apc": {
+                "assets": {
+                    "ap-1": {"model": "fwap-D", "sysConfig": {"name": "AP 1"}},
+                }
+            }
+        },
+        "assets": {
+            "ap-1": {
+                "aps": {
+                    "ath0": {
+                        "ssid": "TestNet",
+                        "band": "2g",
+                        "channel": "6",
+                        "width": "80",
+                        "txPower": "20",
+                        "txBytes": "100",
+                        "rxBytes": 200.9,
+                    },
+                },
+                "wifis": {
+                    "wifi0": {"band": "2g", "temp": "42"},
+                    "wifi1": {"band": "5g", "temp": float("nan")},
+                },
+                "healthySince": 1700000000.5,
+                "cpu": "0.5",
+                "freeMem": 0.9,
+                "latencyToController": "12.5",
+                "upstreamRSSIs": ["-60", -61.5, "bad", True, float("inf")],
+                "upstreamRxRates": "bad",
+                "upstreamTxRates": [True],
+            }
+        },
+        "hosts": [
+            {
+                "mac": "02:00:00:00:AA:01",
+                "staInfo": {
+                    "assetUID": "ap-1",
+                    "band": "2g",
+                    "ssid": "TestNet",
+                    "channel": "6",
+                    "txRate": "866",
+                    "rxRate": 433.9,
+                    "rssi": "-55",
+                    "snr": "-92",
+                },
+            },
+            {
+                "mac": "02:00:00:00:AA:02",
+                "staInfo": {
+                    "assetUID": "ap-1",
+                    "band": "2g",
+                    "ssid": "TestNet",
+                    "channel": -3,
+                    "txRate": -1,
+                    "rxRate": -2,
+                    "rssi": "bad",
+                    "snr": True,
+                },
+            },
+        ],
+    }
+
+    manager.handle_refresh(payload)
+
+    live = manager.get_access_point_live("ap-1")
+    assert live is not None
+    assert live.channel_by_band == {"2g": 6}
+    assert live.width_by_band == {"2g": 80}
+    assert live.tx_power_by_band == {"2g": 20}
+    assert live.temperature_by_band == {"2g": 42}
+    assert live.healthy_since == 1700000000.5
+    assert live.cpu_percent == 0.5
+    assert live.free_memory_percent == 90.0
+    assert live.latency_ms == 12.5
+    assert live.upstream_rssis == (-60, -61.5)
+    assert live.upstream_rx_rates is None
+    assert live.upstream_tx_rates is None
+
+    assert manager.get_ssid_band_tx_bytes("TestNet", "2g") == 100
+    assert manager.get_ssid_band_rx_bytes("TestNet", "2g") == 200
+
+    good = manager.get_sta_connection("02:00:00:00:AA:01")
+    assert good is not None
+    assert good.channel == 6
+    assert good.tx_rate == 866
+    assert good.rx_rate == 433
+    assert good.rssi == -55
+    assert good.snr == -92
+
+    bad = manager.get_sta_connection("02:00:00:00:AA:02")
+    assert bad is not None
+    assert bad.channel is None
+    assert bad.tx_rate is None
+    assert bad.rx_rate is None
+    assert bad.rssi is None
+    assert bad.snr is None

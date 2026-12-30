@@ -34,6 +34,7 @@ from ..const import (
     PLATFORM_SWITCH,
 )
 from ..helpers.device_registry import (
+    async_get_entry_device,
     async_remove_entry_device,
     device_belongs_to_entry,
     find_other_device_with_connection,
@@ -103,6 +104,12 @@ from ..utils.flow import (
     iter_flow_rows,
     metric_ranking_sort_key,
 )
+from ..utils.host_policy import (
+    HOST_POLICY_ACL_KEY,
+    HOST_POLICY_MONITOR_KEY,
+    resolve_host_policy_emergency_access,
+    resolve_host_policy_monitoring,
+)
 from ..utils.network import (
     active_wan_ipv4_address,
     build_network_inventory,
@@ -129,9 +136,6 @@ ORPHAN_POLICY_RETAIN_UNAVAILABLE_UNTIL_DESELECTED: Final = (
     "retain_unavailable_until_deselected"
 )
 _DEFAULT_BOX_NAME: Final = "Firewalla"
-_RAW_HOST_MONITOR_KEY: Final = "monitor"
-_RAW_HOST_ACL_KEY: Final = "acl"
-_RAW_HOST_ACL_TIMER_KEY: Final = "aclTimer"
 _RAW_MONTHLY_WAN_USAGE_KEY: Final = "monthlyDataUsageOnWans"
 _RAW_DATA_USAGE_PLAN_KEY: Final = "dataUsagePlan"
 _RAW_WEAK_PASSWORD_SCAN_KEY: Final = "weakPasswordScanResult"
@@ -467,30 +471,23 @@ class FirewallaIntegrationManager(FirewallaBaseManager):
         """Write one host-scoped policy payload to the requested host."""
         result = await self.client.async_set_host_policy(host_mac, policy_value)
         self._apply_optimistic_host_policy(host_mac, policy_value)
-        monitoring = policy_value.get(_RAW_HOST_MONITOR_KEY)
-        if isinstance(monitoring, bool):
+        if HOST_POLICY_MONITOR_KEY in policy_value:
             # Monitoring is the one host policy key the normalized snapshot carries,
             # so the write has to land there as well for entities to follow it.
+            monitoring = resolve_host_policy_monitoring(policy_value)
             self._apply_optimistic_host(
                 host_mac,
                 transform=lambda host: replace(host, monitoring=monitoring),
             )
-        acl = policy_value.get(_RAW_HOST_ACL_KEY)
-        if isinstance(acl, bool):
+        if HOST_POLICY_ACL_KEY in policy_value:
             # Emergency Access is carried on the snapshot too (acl false = on).
-            timer = policy_value.get(_RAW_HOST_ACL_TIMER_KEY)
-            until = (
-                int(timer["time"])
-                if not acl
-                and isinstance(timer, dict)
-                and timer.get("state") is True
-                and isinstance(timer.get("time"), int)
-                else None
-            )
+            emergency_access, until = resolve_host_policy_emergency_access(policy_value)
             self._apply_optimistic_host(
                 host_mac,
                 transform=lambda host: replace(
-                    host, emergency_access=not acl, emergency_access_until=until
+                    host,
+                    emergency_access=emergency_access,
+                    emergency_access_until=until,
                 ),
             )
         return result
@@ -2998,6 +2995,59 @@ class FirewallaIntegrationManager(FirewallaBaseManager):
         if host is not None and host.host_name:
             return host.host_name
         return f"{_TRACKED_CLIENT_DEVICE_NAME_PREFIX} {dr.format_mac(mac)}"
+
+    def build_tracked_client_device_info(
+        self, mac: str, host: FirewallaHostRuntime | None
+    ) -> DeviceInfo:
+        """Build the device info identity for one tracked client.
+
+        Selected (picked) device trackers declare this so Core 2026.11+ links
+        them to the manager-owned tracked-client device instead of building a
+        default one. The MAC connection is only declared when no other
+        device of the same config entry already owns it, so the declaration
+        never collides with (or deletes) a live asset device or a stale
+        holder; the tracker still links through the stable identifier. The
+        name fallback and serial mirror the manager-owned device exactly, so
+        the declaration never renames, reassigns or duplicates it.
+        """
+        formatted_mac = dr.format_mac(mac)
+        identifier = self.build_tracked_client_device_identifier(mac)
+        connection = (dr.CONNECTION_NETWORK_MAC, formatted_mac)
+        device_registry = dr.async_get(self.coordinator.hass)
+        existing_tracked = async_get_entry_device(
+            device_registry, identifier, self.entry.entry_id
+        )
+        conflicting = find_other_device_with_connection(
+            device_registry,
+            connection,
+            existing_tracked.id if existing_tracked is not None else "",
+            config_entry_id=self.entry.entry_id,
+        )
+        if conflicting is None:
+            return DeviceInfo(
+                identifiers={identifier},
+                connections={connection},
+                manufacturer=MANUFACTURER,
+                model=_TRACKED_CLIENT_DEVICE_MODEL,
+                name=self._build_tracked_client_device_name(mac, host),
+                serial_number=formatted_mac,
+            )
+        key = ("tracked_client", formatted_mac)
+        if key not in self._logged_skipped_macs:
+            self._logged_skipped_macs.add(key)
+            LOGGER.debug(
+                "Skipping MAC connection for tracked client %s; "
+                "already owned by device %s",
+                formatted_mac,
+                conflicting.id,
+            )
+        return DeviceInfo(
+            identifiers={identifier},
+            manufacturer=MANUFACTURER,
+            model=_TRACKED_CLIENT_DEVICE_MODEL,
+            name=self._build_tracked_client_device_name(mac, host),
+            serial_number=formatted_mac,
+        )
 
     def async_ensure_primary_device(self) -> dr.DeviceEntry:
         """Ensure the primary Firewalla device exists in the device registry."""

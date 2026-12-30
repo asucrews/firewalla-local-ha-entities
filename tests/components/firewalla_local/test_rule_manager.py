@@ -458,3 +458,36 @@ async def test_async_delete_rule_updates_index_and_preserves_template() -> None:
     selected_view = manager.get_selected_rule_view("744")
     assert selected_view is not None
     assert selected_view.matching_rules == ()
+
+
+def test_get_switch_candidate_choices_names_host_scoped_rule() -> None:
+    """A host-scoped Internet Block rule is a candidate with its host name."""
+    raw_rule: dict[str, object] = {
+        "pid": "911",
+        "action": "block",
+        "target": "TAG",
+        "type": "mac",
+        "scope": ["02:00:00:00:00:AA"],
+        "dnsmasq_only": True,
+        "disabled": "0",
+    }
+    rule = FirewallaPolicyRule(
+        rule_id="911",
+        action="block",
+        target="TAG",
+        target_type="mac",
+        direction="bidirection",
+        enabled=True,
+        purpose=None,
+        scope=("02:00:00:00:00:AA",),
+        target_name="test-host-a [02:00:00:00:00:AA]",
+        dnsmasq_only=True,
+        raw_update_payload=raw_rule,
+    )
+    snapshot = _build_snapshot(rule)
+    manager, _, _, _ = _build_manager(snapshot)
+    manager.handle_refresh({"policyRules": [raw_rule]}, snapshot)
+
+    assert manager.get_switch_candidate_choices() == {
+        "911": "[911] block internet for test-host-a [02:00:00:00:00:AA] (enabled)"
+    }

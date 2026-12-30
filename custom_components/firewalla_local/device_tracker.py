@@ -5,11 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from homeassistant.components.device_tracker import ScannerEntity  # type: ignore[attr-defined]
+from homeassistant.components.device_tracker import ScannerEntity  # type: ignore[attr-defined, unused-ignore]
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -52,6 +53,7 @@ from .coordinator import (
 from .helpers.device_registry import (
     async_get_entry_device,
     async_get_entry_device_by_connection,
+    device_belongs_to_entry,
 )
 from .managers import FirewallaHostManager, FirewallaWirelessManager
 from .models import FirewallaHostRuntime
@@ -196,6 +198,17 @@ class FirewallaDeviceTracker(
                 suffix=ENTITY_SUFFIX_DEVICE_TRACKER,
             )
         )
+        if self._is_picked:
+            device_info: DeviceInfo = (
+                entry.runtime_data.integration_manager.build_tracked_client_device_info(
+                    mac, self._host
+                )
+            )
+        else:
+            device_info = self._attached_auto_device_info()
+        # Core <=2026.10 types this attribute as None and ignores the
+        # declaration; Core 2026.11+ reads it to link the tracker.
+        self._attr_device_info = device_info  # type: ignore[assignment, unused-ignore]
         if not self._is_picked:
             self._attr_has_entity_name = False
             host = self._host
@@ -204,6 +217,37 @@ class FirewallaDeviceTracker(
                 if host is not None and host.host_name
                 else self._attr_mac_address
             )
+
+    def _attached_auto_device_info(self) -> DeviceInfo:
+        """Return the declaration preserving a pre-existing automatic link.
+
+        Core 2026.11+ applies the declaration when the entity is added, and
+        an empty declaration would clear a restored device link, so
+        re-declare the already-linked device's keys (identifiers preferred,
+        otherwise connections) without a name, leaving the device's name
+        untouched. Trackers with no linked device still declare no device.
+        """
+        entity_registry = er.async_get(self.coordinator.hass)
+        entity_id = entity_registry.async_get_entity_id(
+            PLATFORM_DEVICE_TRACKER, DOMAIN, str(self._attr_unique_id)
+        )
+        if entity_id is None:
+            return DeviceInfo()
+        existing_entry = entity_registry.async_get(entity_id)
+        if existing_entry is None or existing_entry.device_id is None:
+            return DeviceInfo()
+        existing_device = dr.async_get(self.coordinator.hass).async_get(
+            existing_entry.device_id
+        )
+        if not isinstance(existing_device, dr.DeviceEntry):
+            return DeviceInfo()
+        if not device_belongs_to_entry(existing_device, self._entry.entry_id):
+            return DeviceInfo()
+        if existing_device.identifiers:
+            return DeviceInfo(identifiers=set(existing_device.identifiers))
+        if existing_device.connections:
+            return DeviceInfo(connections=set(existing_device.connections))
+        return DeviceInfo()
 
     @property
     def host_manager(self) -> FirewallaHostManager:
